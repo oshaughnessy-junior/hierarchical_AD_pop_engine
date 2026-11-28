@@ -448,9 +448,9 @@ def combine(chans, kind):
                 share={ch: float(np.exp(c[kind]["logRI"] - tot)) for ch, c in chans.items() if kind in c})
 
 
-def run_point(rp, key, fs, kinds, ref, rng, mult=10, checks=False):
+def run_point(rp, key, fs, kinds, ref, rng, mult=10, checks=False, nc_mult=None):
     r = json.load(open(rp)); model = r["model"]; args = make_args(r["f_dep"])
-    H.FIELD_SEED = fs; MULT["N_C"] = mult; t0 = time.time()
+    H.FIELD_SEED = fs; MULT["N_C"] = mult if nc_mult is None else nc_mult; t0 = time.time()
     B = H.build(args, model, key, 24000, 18000 * mult, r.get("final_proposal"))
     pl, like, nA = B["pl"], B["like"], B["nA"]
     th = {n: float(r["theta_map"][n]) for n in B["names"]}; full = dict(th); full.update(B["consts"]); kap = full.pop("kappa")
@@ -582,6 +582,7 @@ def main():
     ap.add_argument("--configs", default="50005:None,60006:None,70007:None,50005:1,50005:2,50005:3")
     ap.add_argument("--kinds", default="fit4,fit3,nal,samp"); ap.add_argument("--ref", default=None)
     ap.add_argument("--checks", action="store_true"); ap.add_argument("--seed", type=int, default=20261126); ap.add_argument("--mult", type=int, default=10)
+    ap.add_argument("--nc-mult", type=int, default=None, help="channel-C draw multiplier (N_C = 2500 x this); default --mult")
     ap.add_argument("--selection", default="injections", help="injections (as the campaign) or grid (faster; the event term is unchanged)")
     a = ap.parse_args(); NP.install_rift_stub(); SELECTION["v"] = a.selection
     if a.mode == "synth":
@@ -591,7 +592,7 @@ def main():
         k, fs = c.split(":"); nm = f"{k}|{fs}|{a.mult}"
         if nm in res: continue
         rng = np.random.default_rng([a.seed, int(k), 0 if fs == "None" else 1 + int(fs)])
-        out = run_point(a.result, int(k), None if fs == "None" else int(fs), kinds, a.ref, rng, mult=a.mult, checks=a.checks and i == 0)
+        out = run_point(a.result, int(k), None if fs == "None" else int(fs), kinds, a.ref, rng, mult=a.mult, checks=a.checks and i == 0, nc_mult=a.nc_mult)
         out["selection"] = a.selection
         res[nm] = out
         json.dump(res, open(a.out + ".tmp", "w"), indent=1, default=float); os.replace(a.out + ".tmp", a.out)
