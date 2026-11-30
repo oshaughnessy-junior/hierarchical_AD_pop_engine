@@ -1,6 +1,6 @@
-# BS_nuts SPORC environment (source me). Engine worktree engine-nuts, branch reassess-nuts-20261127.
+# BS_nuts SPORC environment (source me). Engine worktree engine-exactweight, branch reassess-exactweight-20261128 (path-weighted cascade). The 2026-11-27 pinned setup is in superseded_20261127/.
 W=/home/rossma/hier-reassess-20261121
-E=$W/engine-nuts
+E=$W/engine-exactweight
 export HIER_WS=$W
 export PYTHONPATH=$E:$E/src:$E/demo/inference:$W/gwkokab-sampled/src:$W/stubs
 export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4

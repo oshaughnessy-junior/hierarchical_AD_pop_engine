@@ -1,0 +1,109 @@
+{
+ "map_json": "/home/rossma/hier-reassess-20261121/engine-exactweight/demo/inference/bs_nuts_maps/NULL_floor40/result.json",
+ "model": "NULL",
+ "f_dep": 0.4,
+ "m_max_lo": 40.0,
+ "key": 11,
+ "n_seed": 8000,
+ "n_b": 6000,
+ "chain_seed": 1,
+ "final_proposal": {
+  "alpha": 0.0,
+  "m_max": 40.00000003,
+  "spin": 0.09646197924319114
+ },
+ "names": [
+  "log_R_A",
+  "log_R_B",
+  "m_max_A",
+  "mu_B",
+  "mu_chiB",
+  "sig_B",
+  "sig_chiB",
+  "spin_chi"
+ ],
+ "cascade_pathw": {
+  "kind": "exact",
+  "comps": [
+   [
+    1.0,
+    40.00000003
+   ]
+  ],
+  "floor": 0.0,
+  "alpha": 0.0,
+  "spin0": 0.09646197924319114,
+  "budget_scale": 1.5,
+  "steps_scale": 1.2,
+  "spin_is": null
+ },
+ "m_max_cap": 45.0,
+ "bounds": {
+  "log_R_A": [
+   -3.229315375534335,
+   12.770684624465666
+  ],
+  "log_R_B": [
+   -3.229315375534335,
+   12.770684624465666
+  ],
+  "m_max_A": [
+   40.0,
+   45.0
+  ],
+  "mu_B": [
+   5.0,
+   15.0
+  ],
+  "mu_chiB": [
+   -0.1,
+   0.5
+  ],
+  "sig_B": [
+   0.5,
+   3.0
+  ],
+  "sig_chiB": [
+   0.01,
+   0.3
+  ],
+  "spin_chi": [
+   0.01,
+   0.3
+  ]
+ },
+ "theta_map": {
+  "log_R_A": 9.752840996296499,
+  "log_R_B": 11.84601585058426,
+  "m_max_A": 40.00000003,
+  "mu_B": 9.253728802203666,
+  "mu_chiB": 0.08572729941668385,
+  "sig_B": 2.9999999975,
+  "sig_chiB": 0.15220256598991289,
+  "spin_chi": 0.09646197924319114
+ },
+ "theta_init": {
+  "log_R_A": 9.752840996296499,
+  "log_R_B": 11.84601585058426,
+  "m_max_A": 40.0005,
+  "mu_B": 9.253728802203666,
+  "mu_chiB": 0.08572729941668385,
+  "sig_B": 2.99975,
+  "sig_chiB": 0.15220256598991289,
+  "spin_chi": 0.09646197924319114
+ },
+ "lnL_map": 2048.7856705856543,
+ "lnL_init": 2048.780389782262,
+ "ref_lnL": 2048.785670585654,
+ "ref_src": "reeval_n8000.json",
+ "num_warmup": 500,
+ "num_samples": 1000,
+ "chunk": 25,
+ "max_tree_depth": 6,
+ "target_accept": 0.8,
+ "dense_mass": true,
+ "host": "skl-a-54.rc.rit.edu",
+ "slurm_job": "22186007",
+ "pid": 1892245,
+ "started": "2026-11-29 02:18:56"
+}
