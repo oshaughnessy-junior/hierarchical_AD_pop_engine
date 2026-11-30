@@ -1,0 +1,14 @@
+START Mon Nov 30 04:52:43 PM EST 2026 job 22186026 node skl-a-06.rc.rit.edu tag REFRC_floor40 chain 2 commit adc6fcb proposal defensive cap none
+ERROR:2026-11-30 16:53:03,113:jax._src.xla_bridge:444: Jax plugin configuration error: Exception when calling jax_plugins.xla_cuda12.initialize()
+Traceback (most recent call last):
+  File "/home/rossma/hier-reassess-20261121/env/lib/python3.12/site-packages/jax/_src/xla_bridge.py", line 442, in discover_pjrt_plugins
+    plugin_module.initialize()
+  File "/home/rossma/hier-reassess-20261121/env/lib/python3.12/site-packages/jax_plugins/xla_cuda12/__init__.py", line 324, in initialize
+    _check_cuda_versions(raise_on_first_error=True)
+  File "/home/rossma/hier-reassess-20261121/env/lib/python3.12/site-packages/jax_plugins/xla_cuda12/__init__.py", line 281, in _check_cuda_versions
+    local_device_count = cuda_versions.cuda_device_count()
+                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: jaxlib/cuda/versions_helpers.cc:113: operation cuInit(0) failed: CUDA_ERROR_NO_DEVICE
+[REFRC f_dep=0.4 floor=40.0 key=11 n_seed=8000 n_b=6000 chain_seed=2] proposal={'alpha': 0.0, 'm_max': 40.00036873373729, 'spin': 0.0923933116087436}
+lnL at MAP 2075.453 (reference 2082.9954131221334 from reeval_n8000.json); at init 2075.450
+  0%|          | 0/500 [00:00<?, ?it/s]warmup:   0%|          | 1/500 [00:09<1:19:42,  9.58s/it, 1 steps of size 2.34e+00. acc. prob=0.00]warmup:   0%|          | 2/500 [00:11<42:21,  5.10s/it, 1 steps of size 2.30e-01. acc. prob=0.00]  warmup:   1%|          | 3/500 [00:13<31:56,  3.86s/it, 1 steps of size 1.67e-02. acc. prob=0.00]warmup:   1%|          | 4/500 [01:52<5:41:06, 41.26s/it, 63 steps of size 1.80e-02. acc. prob=0.25]warmup:   1%|          | 5/500 [03:35<8:42:46, 63.37s/it, 63 steps of size 1.86e-02. acc. prob=0.38]warmup:   1%|          | 6/500 [05:05<9:57:12, 72.53s/it, 63 steps of size 2.83e-02. acc. prob=0.48]

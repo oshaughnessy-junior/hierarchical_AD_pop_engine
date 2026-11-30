@@ -1,0 +1,116 @@
+{
+ "map_json": "/home/rossma/hier-reassess-20261121/engine-exactweight/demo/inference/bs_nuts_maps/BB_floor40/result.json",
+ "model": "BB",
+ "f_dep": 0.4,
+ "m_max_lo": 40.0,
+ "key": 11,
+ "n_seed": 8000,
+ "n_b": 6000,
+ "chain_seed": 1,
+ "final_proposal": {
+  "alpha": 0.0,
+  "m_max": 40.000444665760796,
+  "spin": 0.022216494715716184
+ },
+ "names": [
+  "log_R_A",
+  "log_R_B",
+  "log_R_C",
+  "m_max_A",
+  "mu_B",
+  "mu_chiB",
+  "sig_B",
+  "sig_chiB",
+  "spin_chi"
+ ],
+ "cascade_pathw": {
+  "kind": "exact",
+  "comps": [
+   [
+    1.0,
+    40.000444665760796
+   ]
+  ],
+  "floor": 0.0,
+  "alpha": 0.0,
+  "spin0": 0.022216494715716184,
+  "budget_scale": 1.5,
+  "steps_scale": 1.2,
+  "spin_is": null
+ },
+ "m_max_cap": 45.0,
+ "bounds": {
+  "log_R_A": [
+   -3.229315375534335,
+   12.770684624465666
+  ],
+  "log_R_B": [
+   -3.229315375534335,
+   12.770684624465666
+  ],
+  "log_R_C": [
+   -3.229315375534335,
+   12.770684624465666
+  ],
+  "m_max_A": [
+   40.0,
+   45.0
+  ],
+  "mu_B": [
+   5.0,
+   15.0
+  ],
+  "mu_chiB": [
+   -0.1,
+   0.5
+  ],
+  "sig_B": [
+   0.5,
+   3.0
+  ],
+  "sig_chiB": [
+   0.01,
+   0.3
+  ],
+  "spin_chi": [
+   0.01,
+   0.3
+  ]
+ },
+ "theta_map": {
+  "log_R_A": 9.616892323809214,
+  "log_R_B": 11.48159153921204,
+  "log_R_C": 10.921856079684119,
+  "m_max_A": 40.000444665760796,
+  "mu_B": 8.472808015001366,
+  "mu_chiB": 0.02648881198392747,
+  "sig_B": 1.8356107335465466,
+  "sig_chiB": 0.02704949146055171,
+  "spin_chi": 0.022216494715716184
+ },
+ "theta_init": {
+  "log_R_A": 9.616892323809214,
+  "log_R_B": 11.48159153921204,
+  "log_R_C": 10.921856079684119,
+  "m_max_A": 40.0005,
+  "mu_B": 8.472808015001366,
+  "mu_chiB": 0.02648881198392747,
+  "sig_B": 1.8356107335465466,
+  "sig_chiB": 0.02704949146055171,
+  "spin_chi": 0.022216494715716184
+ },
+ "lnL_map": 2058.853022020947,
+ "lnL_init": 2058.8531085639393,
+ "ref_lnL": 2058.8530220209464,
+ "ref_src": "reeval_n8000.json",
+ "num_warmup": 500,
+ "num_samples": 1000,
+ "chunk": 25,
+ "max_tree_depth": 6,
+ "target_accept": 0.8,
+ "dense_mass": true,
+ "host": "skl-a-20.rc.rit.edu",
+ "slurm_job": "22186013",
+ "pid": 1291977,
+ "started": "2026-11-29 23:06:18"
+}
