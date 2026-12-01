@@ -1,0 +1,33 @@
+START Tue Dec  1 06:32:48 AM EST 2026 job 22186016 tag BB_floor40 commit adc6fcb proposal exact cap 45
+ERROR:2026-12-01 06:33:20,799:jax._src.xla_bridge:444: Jax plugin configuration error: Exception when calling jax_plugins.xla_cuda12.initialize()
+Traceback (most recent call last):
+  File "/home/rossma/hier-reassess-20261121/env/lib/python3.12/site-packages/jax/_src/xla_bridge.py", line 442, in discover_pjrt_plugins
+    plugin_module.initialize()
+  File "/home/rossma/hier-reassess-20261121/env/lib/python3.12/site-packages/jax_plugins/xla_cuda12/__init__.py", line 324, in initialize
+    _check_cuda_versions(raise_on_first_error=True)
+  File "/home/rossma/hier-reassess-20261121/env/lib/python3.12/site-packages/jax_plugins/xla_cuda12/__init__.py", line 281, in _check_cuda_versions
+    local_device_count = cuda_versions.cuda_device_count()
+                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: jaxlib/cuda/versions_helpers.cc:113: operation cuInit(0) failed: CUDA_ERROR_NO_DEVICE
+draw 34: pinned 2081.501 exact 2077.402 diff +4.099
+draw 85: pinned 2076.326 exact 2071.855 diff +4.472
+draw 157: pinned 2081.688 exact 2080.523 diff +1.165
+draw 366: pinned 2079.118 exact 2075.406 diff +3.712
+draw 562: pinned 2083.209 exact 2083.207 diff +0.003
+draw 641: pinned 2081.160 exact 2079.286 diff +1.874
+draw 1054: pinned 2081.778 exact 2078.557 diff +3.220
+draw 1064: pinned 2082.690 exact 2080.923 diff +1.766
+draw 1140: pinned 2082.210 exact 2080.389 diff +1.821
+draw 1175: pinned 2082.949 exact 2079.287 diff +3.662
+draw 1270: pinned 2077.850 exact 2075.679 diff +2.171
+draw 1325: pinned 2080.441 exact 2079.443 diff +0.998
+draw 1326: pinned 2077.760 exact 2071.202 diff +6.558
+draw 1357: pinned 2075.698 exact 2073.076 diff +2.622
+draw 1529: pinned 2076.748 exact 2071.689 diff +5.059
+draw 1699: pinned 2080.284 exact 2077.668 diff +2.615
+draw 1770: pinned 2082.292 exact 2080.411 diff +1.882
+draw 1909: pinned 2078.126 exact 2074.914 diff +3.212
+draw 1963: pinned 2083.174 exact 2082.471 diff +0.702
+draw 2033: pinned 2083.307 exact 2082.117 diff +1.189
+pinned - exact: mean +2.640 sd 1.6229937046843663 max|.| 6.558
+END Tue Dec  1 06:42:22 AM EST 2026 rc=0
