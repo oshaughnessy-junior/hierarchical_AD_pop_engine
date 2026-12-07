@@ -65,6 +65,8 @@ M_MAX_LO = 40.0
 FREE_KAPPA = None      # (lo, hi) when kappa is fitted (--free-kappa)
 KAPPA_INIT = 2.7
 LOG_R_RANGE = None     # (lo, hi) offsets from logr0 for every log_R_* (--log-r-range)
+SPIN9D = False         # --likelihood native9d: component spins, 9D event fits, spin-weighted selection
+LAM_B_RANGE, BETA_B_RANGE = (0.02, 1.0), (-1.0, 1.0)   # field spin law priors (native9d)
 
 BSERIES = {
     "NULL": dict(exch=1, geta=False, bmix=False, chc="off"),
@@ -109,6 +111,8 @@ def _model_spec(model, logr0, rw=8.0):
     c = {"v_esc": 1000.0}
     rB = {"log_R_B": (logr0 - rw, logr0 + rw)}
     spinB = {"mu_chiB": (-0.1, 0.5), "sig_chiB": (0.01, 0.3)}
+    if SPIN9D:                          # bounded-exponential magnitude scale and cos-tilt slope
+        spinB = {"lam_B": LAM_B_RANGE, "beta_B": BETA_B_RANGE}
     if model in BSERIES:
         sp = BSERIES[model]
         b.update(m_max_A=(M_MAX_LO, 70.0), mu_B=(5.0, 15.0),
@@ -136,6 +140,9 @@ def _model_spec(model, logr0, rw=8.0):
 
 def default_init(model, logr0):
     th = _default_init(model, logr0)
+    if SPIN9D and "mu_chiB" in th:      # moment-matched to the 4D chi_eff Gaussian
+        import spin9d_samplers as S9
+        th["lam_B"], th["beta_B"] = S9.map_chi_gaussian(th.pop("mu_chiB"), th.pop("sig_chiB"), th["mu_B"], th["sig_B"])
     if FREE_KAPPA is not None:
         th["kappa"] = KAPPA_INIT
     return th
@@ -187,6 +194,9 @@ def configure(pl, model, f_dep, key, prop=None):
     bpm.KERNEL_GETA_ETA0 = 0.23; bpm.KERNEL_GETA_P = 4.0
     bpm.KERNEL_GETA_W = 0.03; bpm.KERNEL_GETA_FLOOR = 0.0
     pl.CHANNEL_C = "off"; pl.ALIGNED_SEED = False
+    pl.B9_REF = None
+    if SPIN9D and prop is not None and "lam_B" in prop:
+        pl.B9_REF = {k: prop[k] for k in ("mu_B", "sig_B", "lam_B", "beta_B")}
     if model in BSERIES:
         sp = BSERIES[model]
         bpm.EXCHANGE_MODE = sp["exch"]
@@ -261,6 +271,9 @@ def build(args, model, key, n_seed, n_b, prop=None, dry=False):
         thin = {0: 1.0, 1: 1.0}
     if dry:
         T_dry = 1.0
+        if getattr(args, "likelihood", "nal3d") == "native9d":
+            import native9d_build as NB
+            return NB.dry(args, model, sys.modules[__name__])
         if getattr(args, "selection", "grid") == "injections":
             T_dry = float(np.load(args.injection_file)["T_obs_s"]) / (365.25 * 86400.0)
         elif getattr(args, "likelihood", "nal3d") == "native4d":   # same rate units as _build_native4d
@@ -273,6 +286,9 @@ def build(args, model, key, n_seed, n_b, prop=None, dry=False):
     configure(pl, model, args.f_dep, key, prop)
     M = pl.M
     assert float(M.T_OBS) == 1.0
+    if getattr(args, "likelihood", "nal3d") == "native9d":
+        import native9d_build as NB
+        return NB.build(args, model, pl, M, n_seed, n_b, sys.modules[__name__])
     comb, nA = pl.make_combined_pl(n_seed, n_b)
     if getattr(args, "likelihood", "nal3d") == "native4d":
         return _build_native4d(args, cat, pl, M, model, comb, nA, thin)
@@ -453,7 +469,13 @@ def prop_ref_from(model, th):
     if model in ("H0", "H1", "H2"):
         return dict(mu=float(th["mu_A"]), sig=float(th["sig_A"]), spin=float(th["spin_chi"]))
     if model == "REFRC" or model in BSERIES:
-        return dict(alpha=0.0, m_max=float(th["m_max_A"]), spin=float(th["spin_chi"]))
+        out = dict(alpha=0.0, m_max=float(th["m_max_A"]), spin=float(th["spin_chi"]))
+        if SPIN9D:                      # field-B importance-sampling reference (native9d)
+            out.update({k: float(th[k]) for k in ("mu_B", "sig_B", "lam_B", "beta_B")})
+        return out
+    if model == "REF" and SPIN9D:
+        return dict(alpha=0.0, m_max=float(th["m_max_A"]), spin=float(th["spin_chi"]),
+                    **{k: float(th[k]) for k in ("mu_B", "sig_B", "lam_B", "beta_B")})
     return None
 
 
@@ -739,7 +761,11 @@ def main():
                    help="L-BFGS-B may move each parameter by at most this x prior width")
     p.add_argument("--outdir", default=None)
     # ---- opt-in revised 4D event likelihoods (A's native4d path) ----
-    p.add_argument("--likelihood", default="nal3d", choices=["nal3d", "native4d"])
+    p.add_argument("--likelihood", default="nal3d", choices=["nal3d", "native4d", "native9d"])
+    p.add_argument("--native9d-tables", default=os.path.join(WS, "native9d-scratch/tables/native9d_events.npz"))
+    p.add_argument("--native9d-injections", default=os.path.join(WS, "native9d-scratch/tables/o1o4b_found_polar.npz"))
+    p.add_argument("--native9d-nodes", type=int, default=16)
+    p.add_argument("--native9d-workers", type=int, default=8, help="processes for the per-build z integrals")
     p.add_argument("--kappa", type=float, default=2.7, help="native4d: fixed redshift-evolution index "
                    "(with --free-kappa: the starting value)")
     p.add_argument("--field-seed", type=int, default=None,
@@ -768,6 +794,10 @@ def main():
     if args.free_kappa is not None and args.likelihood != "native4d":
         raise SystemExit("--free-kappa needs --likelihood native4d")
     FREE_KAPPA = args.free_kappa; KAPPA_INIT = float(args.kappa)
+    global SPIN9D
+    SPIN9D = args.likelihood == "native9d"
+    if SPIN9D and FREE_KAPPA is not None:
+        raise SystemExit("native9d integrates z once per build at fixed --kappa")
     global FIELD_SEED
     FIELD_SEED = args.field_seed
     global LOG_R_RANGE

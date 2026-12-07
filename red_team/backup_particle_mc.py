@@ -954,6 +954,16 @@ RETAIN_SOFT = False
 # free-v_esc refit); widening to ~100-150 smooths d(logL)/d(v_esc) at
 # modest n_seed.  Set BEFORE the first trace.
 RETAIN_TAU = 50.0
+# opt-in (native9d, 2026-12-06): on the non-Aligned vector path, draw first-generation
+# bodies' tilts from a von Mises-Fisher law about L-hat with this concentration (later
+# generations stay isotropic, azimuths uniform).  None = cfg.orientation.sample (committed).
+# Read at trace time; the aligned path never reads it.
+ORIENT_G1_KAPPA = None
+
+
+def _vmf_cos(u, kappa):
+    """cos(tilt) of a von Mises-Fisher(kappa) direction about z from a uniform u in (0, 1)."""
+    return 1.0 + jnp.log(u + (1.0 - u) * jnp.exp(-2.0 * kappa)) / kappa
 
 # ---------------------------------------------------------------------------
 # Prototype 4 — TRUE in-cluster SUM OF KERNELS (K_tot = K1 + K2 in ONE cascade;
@@ -2040,9 +2050,16 @@ def particle_mc_jax_soft(
             # ``key_o`` is folded off the independent orientation stream so
             # the selection RNG (and hence the Aligned numerics) is untouched.
             key_o = jax.random.fold_in(orientation_key, k)
-            th1, ph1, th2, ph2 = cfg.orientation.sample(key_o, 1)
-            ct1 = jnp.cos(th1[0])
-            ct2 = jnp.cos(th2[0])
+            if ORIENT_G1_KAPPA is None:
+                th1, ph1, th2, ph2 = cfg.orientation.sample(key_o, 1)
+                ct1 = jnp.cos(th1[0])
+                ct2 = jnp.cos(th2[0])
+            else:
+                uo = jax.random.uniform(key_o, (4,), minval=1e-12, maxval=1.0)
+                ct1 = jnp.where(g_i <= 1, _vmf_cos(uo[0], ORIENT_G1_KAPPA), 2.0 * uo[0] - 1.0)
+                ct2 = jnp.where(g_j <= 1, _vmf_cos(uo[1], ORIENT_G1_KAPPA), 2.0 * uo[1] - 1.0)
+                ph1 = (2.0 * jnp.pi * uo[2])[None]
+                ph2 = (2.0 * jnp.pi * uo[3])[None]
             dphi = ph2[0] - ph1[0]
             # Parallel projection χ_z = χ·cos θ feeds M_rem's chi_eff.
             chi_z_i = chi_i * ct1
@@ -2155,6 +2172,13 @@ def particle_mc_jax_soft(
         )
         nan_row = jnp.full_like(rec_event, jnp.nan)
         rec = jnp.where(is_event, rec_event, nan_row)
+        if not aligned_path:
+            # native9d: the orientation this step's remnant physics used, heavier-first
+            # (cos t1, cos t2, phi1, phi2) in the L frame, appended as record columns 8-11.
+            o_rec = jnp.stack([jnp.where(heavier_is_i, ct1, ct2), jnp.where(heavier_is_i, ct2, ct1),
+                               jnp.where(heavier_is_i, ph1[0], ph2[0]),
+                               jnp.where(heavier_is_i, ph2[0], ph1[0])]).astype(rec.dtype)
+            rec = jnp.concatenate([rec, jnp.where(is_event, o_rec, jnp.nan)])
         v_kick_out = jnp.where(is_event, v_kick_evt, jnp.nan)
         # Occupancy-scaled descendant weight (smooth in kernel params via
         # δ — no straight-through needed, the B.2 AD headline).

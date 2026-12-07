@@ -1,0 +1,228 @@
+"""Gates G0-G4 for the native9d B-series path (2026-12-06).
+
+  G0  field-law chi_eff moments: analytic vs importance-weighted draws (at the proposal
+      reference and at a shifted point), and the match to the 4D chi_eff Gaussian.
+  G1  lnL finite for all events at the NULL and REFRC 4D MAPs mapped to (lam_B, beta_B);
+      per-event draw ESS, flag ESS < 10.
+  G2  9D vs 4D event terms at the same draws for 10 events (4D uses chi_eff of the
+      same draws): ESS, per-draw rank correlation, response to a field-spin shift.
+  G3  selection N_eff at the G1 points (limit 4 N_events).
+  G4  timing of one lnL and one gradient (separate --g4 run at n_seed 8000).
+
+Run from hier_map_laplace's directory environment (env9d.sh). Writes JSON to --out.
+"""
+import argparse, json, math, os, sys, time, types
+import numpy as np
+import jax, jax.numpy as jnp
+from jax.scipy.special import logsumexp
+
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, HERE)
+WS = os.path.expanduser("~/20261120-hier-reassess")
+
+
+def load_hml():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("hml", os.path.join(HERE, "hier_map_laplace.py"))
+    H = importlib.util.module_from_spec(spec); spec.loader.exec_module(H)
+    sys.modules["hml"] = H
+    return H
+
+
+MAPS = {"NULL": "runs/BS4D_scan/NULL_f0.4/result.json", "REFRC": "runs/BS4D_scan/REFRC_f0.5/result.json"}
+
+
+def mapped_theta(H, model):
+    import spin9d_samplers as S9
+    r = json.load(open(os.path.join(WS, MAPS[model])))
+    th = dict(r["theta_map"])
+    lam, beta = S9.map_chi_gaussian(th.pop("mu_chiB"), th.pop("sig_chiB"), th["mu_B"], th["sig_B"])
+    th.update(lam_B=lam, beta_B=beta)
+    return th, r
+
+
+def make_args(n_seed, nodes, f_dep):
+    return types.SimpleNamespace(
+        likelihood="native9d", kappa=2.7, f_dep=f_dep, native9d_nodes=nodes,
+        native9d_tables=os.path.join(WS, "native9d-scratch/tables/native9d_events.npz"), native9d_workers=8,
+        native9d_injections=os.path.join(WS, "native9d-scratch/tables/o1o4b_found_polar.npz"),
+        catalog=os.path.join(WS, "inputs/full_o3_o4a_o4b_catalog_NAL_exNSBH_etafix.npz"),
+        event_subset="all", selection="grid", n_seed=n_seed)
+
+
+def build_at(H, model, th, n_seed, n_b, nodes, f_dep, key=11):
+    args = make_args(n_seed, nodes, f_dep)
+    H.SPIN9D = True
+    prop = H.prop_ref_from(model, th)
+    B = H.build(args, model, key, n_seed, n_b, prop)
+    theta = jnp.asarray([th[k] for k in B["names"]])
+    return B, theta, args
+
+
+def g0(H, out):
+    import spin9d_samplers as S9
+    res = {}
+    for model in ("NULL", "REFRC"):
+        th, r = mapped_theta(H, model)
+        q_rng = np.random.default_rng(1)
+        m = np.clip(th["mu_B"] + th["sig_B"] * q_rng.standard_normal((400000, 2)), 5.05, 69.3)
+        mean4, sd4 = S9.field_chieff_moments(th["lam_B"], th["beta_B"], m.min(1) / m.max(1))
+        res[model] = dict(target_4d=dict(mean=r["theta_map"]["mu_chiB"], sd=r["theta_map"]["sig_chiB"]),
+                          lam_B=th["lam_B"], beta_B=th["beta_B"], mapped_moments=dict(mean=mean4, sd=sd4))
+    # sampler check (NULL field channel): IS-weighted chi_eff moments vs analytic
+    th, _ = mapped_theta(H, "NULL")
+    import spin9d_samplers as S9
+    pl = H.load_pl(); pl.M.M_MAX = 70.0
+    ref = {k: th[k] for k in ("mu_B", "sig_B", "lam_B", "beta_B")}
+    samp = S9.make_channelB_9d(pl, 200000, ref)
+    checks = []
+    for lab, lam, beta in (("reference", th["lam_B"], th["beta_B"]),
+                           ("shifted", th["lam_B"] * 1.5, max(-1.0, th["beta_B"] - 0.3))):
+        rows, lw = samp(th["mu_B"], th["sig_B"], lam, beta, 0.0)
+        rows = np.asarray(rows); w = np.exp(np.asarray(lw) - logsumexp(lw)); w = w / w.sum()
+        ce = (rows[:, 0] * rows[:, 4] + rows[:, 1] * rows[:, 7]) / (rows[:, 0] + rows[:, 1])
+        mean = float(w @ ce); sd = float(np.sqrt(w @ (ce - mean) ** 2)); ess = float(1 / (w @ w))
+        q = rows[:, 1] / rows[:, 0]
+        # analytic moments at the IS-weighted mass-ratio distribution
+        Ea, Ea2 = S9.mag_moments(lam); m1x = Ea * beta / 3; m2x = Ea2 / 3
+        w1, w2 = 1 / (1 + q), q / (1 + q)
+        sec = float(w @ ((w1 ** 2 + w2 ** 2) * m2x + 2 * w1 * w2 * m1x ** 2))
+        amean, asd = m1x, math.sqrt(sec - m1x ** 2)
+        checks.append(dict(point=lab, lam_B=lam, beta_B=beta, mc_mean=mean, mc_sd=sd, analytic_mean=amean,
+                           analytic_sd=asd, ess=ess, mean_z=(mean - amean) / (sd / math.sqrt(ess)),
+                           sd_rel_err=(sd - asd) / asd, sd_rel_mc_err=1 / math.sqrt(2 * ess)))
+    res["sampler_checks"] = checks
+    out["G0"] = res
+    print(json.dumps(res, indent=1), flush=True)
+
+
+def g1_g3(H, out, n_seed, nodes, f_dep_map, g2_events):
+    res = {}
+    for model in ("NULL", "REFRC"):
+        th, r = mapped_theta(H, model)
+        t0 = time.time()
+        B, theta, args = build_at(H, model, th, n_seed, r["n_b"], nodes, r["f_dep"])
+        tb = time.time() - t0
+        L, (mu, muA) = jax.jit(B["parts"])(theta)
+        lse, ess = B["event_diag"](theta)
+        sd = B["sel_diag"](theta)
+        names = B["tables"].names
+        order = np.argsort(ess)
+        res[model] = dict(f_dep=r["f_dep"], n_seed=n_seed, n_b=r["n_b"], theta={k: float(v) for k, v in th.items()},
+                          lnL=float(L), mu=float(mu), all_finite=bool(np.all(np.isfinite(lse)) and np.all(lse > -1e9)),
+                          n_events=len(names), n_ess_below_10=int(np.sum(ess < 10)),
+                          ess_min=float(ess.min()), ess_median=float(np.median(ess)),
+                          lowest_ess={names[i]: float(ess[i]) for i in order[:10]},
+                          selection=sd, build_s=tb, precompute=B["precompute"])
+        print(model, json.dumps({k: v for k, v in res[model].items() if k != "theta"}, indent=1), flush=True)
+        if model == "NULL":
+            res["G2"] = g2(H, B, th, g2_events)
+            print(json.dumps(res["G2"], indent=1), flush=True)
+            res["quadrature_bias"] = gbias(B, theta, lse)
+            print(json.dumps(res["quadrature_bias"], indent=1), flush=True)
+    out["G1_G3"] = res
+
+
+def gbias(B, theta, lse16, n_events=40, nodes=64, widen=0.5):
+    """Event terms at the production nodes vs 64 nodes on windows widened by `widen` x span per side."""
+    import native9d_population as NP9
+    tab = B["tables"]
+    span = tab.hi - tab.lo
+    order = np.argsort(span)
+    pick = sorted(set(order[np.linspace(0, len(order) - 1, n_events).astype(int)].tolist()))
+    lo = tab.lo - widen * span; hi = tab.hi + widen * span
+    t0 = time.time()
+    logI, st = NP9.precompute_log_I_parallel(os.path.join(WS, "native9d-scratch/tables/native9d_events.npz"), tab,
+                                             B["rows0"], B["kappa"], nodes=nodes, workers=8,
+                                             padding_rows=B["padding"], events=pick, windows=(lo, hi))
+    lw = B["comb"](**{**dict(zip(B["names"], np.asarray(theta).tolist())), **B["consts"]})[1]
+    d, _ = NP9.event_terms(jnp.asarray(np.where(np.isfinite(logI), logI, NP9._MASKED)), lw)
+    d = np.asarray(d)
+    diff = {tab.names[i]: float(lse16[i] - d[i]) for i in pick}
+    v = np.array(list(diff.values()))
+    return dict(nodes_ref=nodes, widen=widen, n_events=len(pick), max_abs=float(np.abs(v).max()),
+                mean=float(v.mean()), sum=float(v.sum()), per_event_extrapolated_total=float(v.mean() * len(tab.names)),
+                worst={k: diff[k] for k in sorted(diff, key=lambda k: -abs(diff[k]))[:5]}, seconds=time.time() - t0)
+
+
+def g2(H, B, th, events):
+    """9D vs 4D event terms at the NULL-map draws."""
+    import native4d_population as NP4
+    NP4.install_rift_stub()
+    P4, meta = NP4.load_event_tables(os.path.join(WS, "runs/A_tables/native4d_events.npz"))
+    names4 = [str(n) for n in meta["name"]]
+    rows = jnp.asarray(B["rows0"]); pad = B["padding"]
+    names9 = B["tables"].names
+    t, lwt = NP4.gl_nodes(meta["lmcd_lo"], meta["lmcd_hi"], 32)
+    m1, m2 = rows[:, 0], rows[:, 1]; mt = m1 + m2; eta = m1 * m2 / mt ** 2
+    x4 = jnp.stack([mt * eta ** 0.6, eta, (m1 * rows[:, 4] + m2 * rows[:, 7]) / mt], 1)
+    ln = NP4.log_norm_pz(2.7)
+    th_alt = dict(th); th_alt["beta_B"] = float(np.clip(th["beta_B"] - 0.5, -1, 1)); th_alt["lam_B"] = th["lam_B"] * 1.5
+    names = B["names"]
+    lw0 = B["comb"](**{**{k: th[k] for k in names}, **B["consts"]})[1]
+    lw1 = B["comb"](**{**{k: th_alt[k] for k in names}, **B["consts"]})[1]
+    rowsout = {}
+    for ev in events:
+        if ev not in names4 or ev not in names9:
+            continue
+        i4 = names4.index(ev); i9 = names9.index(ev)
+        P = {k: v[i4] for k, v in P4.items()}
+        l4 = np.asarray(NP4.event_inner(P, t[i4], lwt[i4], x4, 2.7, ln))
+        l4 = np.where(pad | ~np.isfinite(l4) | (l4 < -1e9), -np.inf, l4)
+        l9 = B["logI"][i9]
+        both = np.isfinite(l4) & np.isfinite(l9)
+
+        def term(lw, l):
+            a = np.asarray(lw) + np.where(np.isfinite(l), l, -np.inf)
+            s = logsumexp(a); return float(s), float(np.exp(2 * s - logsumexp(2 * a)))
+        s9a, e9 = term(lw0, l9); s9b, _ = term(lw1, l9)
+        s4a, e4 = term(lw0, l4); s4b, _ = term(lw1, l4)
+        from scipy.stats import spearmanr
+        rho = float(spearmanr(l4[both], l9[both])[0]) if both.sum() > 10 else None
+        rowsout[ev] = dict(ess9=e9, ess4=e4, n_draws9=int(np.isfinite(l9).sum()), n_draws4=int(np.isfinite(l4).sum()),
+                           spearman_logI=rho, d_spinshift_9d=s9b - s9a, d_spinshift_4d=s4b - s4a)
+    return dict(shift=dict(beta_B=th_alt["beta_B"], lam_B=th_alt["lam_B"]), events=rowsout)
+
+
+def g4(H, out, n_seed, nodes):
+    th, r = mapped_theta(H, "NULL")
+    t0 = time.time()
+    B, theta, args = build_at(H, "NULL", th, n_seed, r["n_b"], nodes, r["f_dep"])
+    tb = time.time() - t0
+    f = jax.jit(lambda t: B["parts"](t)[0]); g = jax.jit(jax.grad(lambda t: B["parts"](t)[0]))
+    res = dict(n_seed=n_seed, n_b=r["n_b"], nodes=nodes, build_s=tb, precompute=B["precompute"],
+               n_draws=int(len(B["rows0"])), n_padding=int(B["padding"].sum()))
+    for lab, fn in (("lnL", f), ("grad", g)):
+        t1 = time.time(); jax.block_until_ready(fn(theta)); t2 = time.time()
+        jax.block_until_ready(fn(theta)); t3 = time.time()
+        res[lab] = dict(first_s=t2 - t1, second_s=t3 - t2)
+    gv = np.asarray(g(theta))
+    res["grad_finite"] = bool(np.all(np.isfinite(gv)))
+    res["grad"] = dict(zip(B["names"], gv.tolist()))
+    out["G4"] = res
+    print(json.dumps(res, indent=1), flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--gates", nargs="+", default=["g0", "g1"])
+    ap.add_argument("--n-seed", type=int, default=3000)
+    ap.add_argument("--nodes", type=int, default=16)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--g2-events", nargs="*", default=[
+        "GW190412", "GW190521", "GW190517_055101", "GW191109_010717", "GW200129_065458",
+        "GW230627_015337", "GW231123_135430", "GW240615_160735", "GW241011_233834", "GW250114_082203"])
+    a = ap.parse_args()
+    H = load_hml()
+    out = json.load(open(a.out)) if os.path.exists(a.out) else {}
+    if "g0" in a.gates:
+        g0(H, out)
+    if "g1" in a.gates:
+        g1_g3(H, out, a.n_seed, a.nodes, None, a.g2_events)
+    if "g4" in a.gates:
+        g4(H, out, a.n_seed, a.nodes)
+    json.dump(out, open(a.out, "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()

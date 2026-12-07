@@ -1,0 +1,350 @@
+"""9D event terms and spin-weighted injection selection for the B-series (native9d path).
+
+Event term. For population draws x_j = (Mc_j, eta_j, s1_j, s2_j) with log weights lw_j,
+
+    I_i = sum_j w_j int dz p(z|kappa) L_i(x_j, z),
+
+with L_i the population9 9D likelihood (native9d_likelihood). As in native4d_population,
+z is integrated by Gauss-Legendre nodes in log Mc_det over a per-event window, with
+z = Mc_det/Mc_j - 1 and p(z|kappa) the native4d redshift law on (0, 2.5].
+
+Draw positions are frozen per build (spin9d_samplers), so the inner integrals
+log I_ij = log int dz p(z|kappa) L_i(x_j, z) do not depend on the hyperparameters at a
+fixed kappa. `precompute_log_I` evaluates them once per build; an lnL evaluation is then
+sum_i logsumexp_j (lw_j + log I_ij). Pairs that cannot contribute (draw outside the
+event's chirp-mass, mass-ratio or spin-cap range, or a padding row) are skipped.
+
+Selection. `InjectionSelection9D` uses the GWTC-5 O1-O4b mixture injections (polar spins,
+mixture weights; found = semianalytic SNR > 10 or min FAR < 1/yr). The population density
+at an injection is a cloud-in-cell estimate in (ln m1, ln m2, a1, a2) from the draws,
+times an analytic tilt density per direction law (spin9d_samplers codes), times uniform
+azimuths.
+"""
+import json, math, os, time
+import numpy as np
+import jax
+import jax.numpy as jnp
+from jax.scipy.special import logsumexp
+
+import native9d_likelihood as N9
+from native4d_population import log_pz, log_norm_pz, ZMAX_POP, _MASKED
+
+jax.config.update("jax_enable_x64", True)
+
+NS_SYSTEMS = ("GW170817", "GW190425", "GW200105_162426", "GW200115_042309", "GW230529_181500")
+EXTRA_EXCLUDED = ("GW190426_152155", "GW190814", "GW190917_114630")
+
+
+def cohort_259(all_events):
+    """CIT expanded BBH cohort: the 267 population events minus 5 NS systems and 3 others."""
+    out = sorted(e for e in all_events if e not in NS_SYSTEMS + EXTRA_EXCLUDED)
+    if len(all_events) == 267 and len(out) != 259:
+        raise ValueError("cohort size %d" % len(out))
+    return out
+
+
+# ---- event tables --------------------------------------------------------------
+def _signature(P):
+    return (len(P["logc"]), P["rf_feat"].shape[0], P["rf_feat"].shape[1], P["h_lr"].shape, P["s_coef"].shape,
+            len(P["g_ldl"]))
+
+
+def build_event_tables(models_dir, points_dir, events, out_npz, margin=0.25):
+    """Pack each event's restored model (from gen_parity_points.py) and its log Mc_det window.
+    Window: [q_0.0005, q_0.9995] of Mc_det over 1000 supported fit-proposal draws, widened by
+    `margin` x the log span on each side and clipped to the fit's Mc_det bounds."""
+    packed, lo, hi = [], [], []
+    for ev in events:
+        rec = json.load(open(os.path.join(models_dir, ev + ".json")))
+        P = N9.pack_model(rec["model"], rec["contract"])
+        x = np.load(os.path.join(points_dir, ev + ".npy"))[8:1008]
+        lm = np.log(x[:, 0] * (1 + x[:, 8]))
+        a, b = np.quantile(lm, [0.0005, 0.9995]); w = b - a
+        a, b = a - margin * w, b + margin * w
+        bd = rec["model"]["bounds"]
+        if bd.get("mc_det_min"):
+            a = max(a, math.log(bd["mc_det_min"]))
+        if bd.get("mc_det_max"):
+            b = min(b, math.log(bd["mc_det_max"]))
+        packed.append(P); lo.append(a); hi.append(b)
+    sigs = sorted({_signature(P) for P in packed})
+    group = np.array([sigs.index(_signature(P)) for P in packed])
+    arrays = dict(names=np.array(events), group=group, lmcd_lo=np.array(lo), lmcd_hi=np.array(hi))
+    for g in range(len(sigs)):
+        idx = np.flatnonzero(group == g)
+        st = N9.stack_models([packed[i] for i in idx])
+        for k, v in st.items():
+            arrays["g%d__%s" % (g, k)] = np.asarray(v)
+    np.savez(out_npz, **arrays)
+    return out_npz
+
+
+class EventTables9D:
+    def __init__(self, npz, events=None):
+        z = np.load(npz, allow_pickle=True)
+        names = [str(n) for n in z["names"]]
+        group = z["group"]
+        self.groups = []
+        for g in range(int(group.max()) + 1):
+            keys = [k for k in z.files if k.startswith("g%d__" % g)]
+            self.groups.append({k.split("__", 1)[1]: z[k] for k in keys})
+        local = np.zeros(len(names), int)
+        for g in range(len(self.groups)):
+            idx = np.flatnonzero(group == g); local[idx] = np.arange(len(idx))
+        keep = range(len(names)) if events is None else [names.index(e) for e in events]
+        self.names = [names[i] for i in keep]
+        self.group = np.array([group[i] for i in keep]); self.local = np.array([local[i] for i in keep])
+        self.lo = np.array([z["lmcd_lo"][i] for i in keep]); self.hi = np.array([z["lmcd_hi"][i] for i in keep])
+
+    def params(self, i):
+        G = self.groups[self.group[i]]
+        return {k: v[self.local[i]] for k, v in G.items()}
+
+
+# ---- inner integrals -------------------------------------------------------------
+def rows_to_x(rows):
+    m1, m2 = rows[:, 0], rows[:, 1]
+    mt = m1 + m2; eta = m1 * m2 / mt ** 2
+    return np.column_stack([mt * eta ** 0.6, eta, rows[:, 2:8]])
+
+
+_EVAL = {}
+
+
+def _evaluator(chunk):
+    if chunk not in _EVAL:
+        def f(x, P):
+            return N9.log_likelihood(x, P)
+        _EVAL[chunk] = jax.jit(f)
+    return _EVAL[chunk]
+
+
+def precompute_log_I(tables, rows, kappa, nodes=16, chunk=16384, events=None, log=None, padding_rows=None,
+                     windows=None):
+    """log I_ij (E, N): log int dz p(z|kappa) L_i(x_j, z), -inf where the pair cannot contribute.
+    rows: numpy (N, >=8) draws. Returns (logI, stats)."""
+    rows = np.asarray(rows); N = len(rows)
+    x = rows_to_x(rows); mc = x[:, 0]
+    q = rows[:, 1] / rows[:, 0]
+    a1 = np.linalg.norm(rows[:, 2:5], axis=1); a2 = np.linalg.norm(rows[:, 5:8], axis=1)
+    pad = np.zeros(N, bool) if padding_rows is None else np.asarray(padding_rows)
+    gx, gw = np.polynomial.legendre.leggauss(nodes)
+    lnorm = float(log_norm_pz(kappa))
+    ev_idx = range(len(tables.names)) if events is None else events
+    logI = np.full((len(tables.names), N), -np.inf)
+    n_pairs = n_pts = 0; t0 = time.time()
+    f = _evaluator(chunk)
+    for i in ev_idx:
+        P = tables.params(i); Pj = N9.as_jax(P)
+        lo, hi = (tables.lo[i], tables.hi[i]) if windows is None else (windows[0][i], windows[1][i])
+        t = (lo + hi) / 2 + (hi - lo) / 2 * gx; lwt = np.log((hi - lo) / 2 * gw)
+        cand = (~pad & (mc * (1 + ZMAX_POP) >= math.exp(lo)) & (mc <= math.exp(hi))
+                & (q >= P["q_min"]) & (q <= P["q_max"]) & (a1 < P["caps"][0]) & (a2 < P["caps"][1]))
+        J = np.flatnonzero(cand)
+        if len(J) == 0:
+            continue
+        z = np.exp(t)[None, :] / mc[J, None] - 1.0                     # (n, K)
+        ok = (z > 0) & (z <= ZMAX_POP)
+        jj, kk = np.nonzero(ok)
+        pts = np.concatenate([x[J[jj]], z[jj, kk][:, None]], 1)
+        base = lwt[kk] + t[kk] - np.log(mc[J[jj]]) + np.asarray(log_pz(jnp.asarray(z[jj, kk]), kappa, lnorm))
+        ll = np.empty(len(pts))
+        for s in range(0, len(pts), chunk):
+            blk = pts[s:s + chunk]; n = len(blk)
+            if n < chunk:
+                blk = np.concatenate([blk, np.tile(P["x_safe"], (chunk - n, 1))])
+            ll[s:s + n] = np.asarray(f(jnp.asarray(blk), Pj))[:n]
+        a = base + ll
+        # logsumexp over nodes per candidate draw
+        out = np.full(len(J), -np.inf)
+        order = np.argsort(jj, kind="stable"); jj_s, a_s = jj[order], a[order]
+        starts = np.flatnonzero(np.r_[True, jj_s[1:] != jj_s[:-1]])
+        mx = np.maximum.reduceat(a_s, starts)
+        fin = np.isfinite(mx)
+        sm = np.add.reduceat(np.exp(a_s - np.repeat(np.where(fin, mx, 0.0), np.diff(np.r_[starts, len(a_s)]))), starts)
+        vals = np.where(fin, mx + np.log(sm), -np.inf)
+        out[jj_s[starts]] = vals
+        logI[i, J] = out
+        n_pairs += len(J); n_pts += len(pts)
+        if log is not None and (i % 25 == 0):
+            log("  precompute event %d/%d %s: %d draws, %d points, %.0fs" % (
+                i, len(tables.names), tables.names[i], len(J), len(pts), time.time() - t0))
+    return logI, dict(n_pairs=n_pairs, n_points=n_pts, seconds=time.time() - t0, nodes=nodes,
+                      s_per_point=(time.time() - t0) / max(n_pts, 1))
+
+
+_WORKER = {}
+
+
+def _worker_init(npz):
+    _WORKER["tables"] = EventTables9D(npz)
+
+
+def _worker_run(task):
+    events, rows, kappa, nodes, chunk, pad, windows = task
+    logI, st = precompute_log_I(_WORKER["tables"], rows, kappa, nodes=nodes, chunk=chunk, events=events,
+                                padding_rows=pad, windows=windows)
+    return events, logI[events], st
+
+
+def precompute_log_I_parallel(npz, tables, rows, kappa, nodes=16, chunk=8192, workers=8, padding_rows=None,
+                              log=None, events=None, windows=None):
+    """precompute_log_I over `workers` single-threaded processes (events split round-robin by cost)."""
+    import multiprocessing as mp
+    rows = np.asarray(rows); N = len(rows)
+    order = np.argsort(-(tables.hi - tables.lo))            # wide windows first
+    if events is not None:
+        order = np.array([i for i in order if i in set(events)])
+    tasks = [(sorted(order[w::workers].tolist()), rows, kappa, nodes, chunk, padding_rows, windows)
+             for w in range(workers)]
+    tasks = [t for t in tasks if t[0]]
+    old = os.environ.get("XLA_FLAGS")
+    os.environ["XLA_FLAGS"] = "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
+    t0 = time.time()
+    try:
+        with mp.get_context("spawn").Pool(workers, initializer=_worker_init, initargs=(npz,)) as pool:
+            res = pool.map(_worker_run, tasks, chunksize=1)
+    finally:
+        if old is None:
+            os.environ.pop("XLA_FLAGS", None)
+        else:
+            os.environ["XLA_FLAGS"] = old
+    logI = np.full((len(tables.names), N), -np.inf)
+    n_pairs = n_pts = 0
+    for ev, part, st in res:
+        logI[ev] = part; n_pairs += st["n_pairs"]; n_pts += st["n_points"]
+    dt = time.time() - t0
+    return logI, dict(n_pairs=n_pairs, n_points=n_pts, seconds=dt, nodes=nodes, workers=workers,
+                      s_per_point=dt / max(n_pts, 1))
+
+
+def event_terms(logI, log_w):
+    """log I_i and per-event draw ESS for weights log_w (jax)."""
+    a = log_w[None, :] + jnp.where(jnp.isfinite(logI), logI, _MASKED)
+    lse = logsumexp(a, 1)
+    ess = jnp.exp(2 * lse - logsumexp(2 * a, 1))
+    return lse, ess
+
+
+# ---- selection ---------------------------------------------------------------------
+MIX_FILE = "gwtc5_mixture-semi_o1_o2-real_o3_o4a_o4b-polar_spins_20260410130052UTC-clipped.hdf"
+LNPDRAW = ("lnpdraw_mass1_source_mass2_source_redshift_spin1_magnitude_spin1_polar_angle_"
+           "spin1_azimuthal_angle_spin2_magnitude_spin2_polar_angle_spin2_azimuthal_angle")
+
+
+def extract_found_injections(hdf, out_npz, snr_thr=10.0, far_thr=1.0, rows_per_chunk=200000):
+    """Found O1-O4b mixture injections (Essick recipe) with masses, z, polar spins, weights."""
+    import h5py
+    with h5py.File(hdf, "r") as f:
+        A = dict(f.attrs.items()); d = f["events"]; n = d.shape[0]
+        searches = [s.decode() if isinstance(s, bytes) else str(s) for s in A["searches"]]
+        keep = {k: [] for k in ("m1", "m2", "z", "a1", "a2", "t1", "t2", "weights", "lnpdraw")}
+        for s in range(0, n, rows_per_chunk):
+            r = d[s:s + rows_per_chunk]
+            far = np.min(np.stack([r[k + "_far"] for k in searches]), 0)
+            found = (r["semianalytic_observed_phase_maximized_snr_net"] > snr_thr) | (far < far_thr)
+            r = r[found]
+            for k, col in (("m1", "mass1_source"), ("m2", "mass2_source"), ("z", "redshift"),
+                           ("a1", "spin1_magnitude"), ("a2", "spin2_magnitude"),
+                           ("t1", "spin1_polar_angle"), ("t2", "spin2_polar_angle"),
+                           ("weights", "weights"), ("lnpdraw", LNPDRAW)):
+                keep[k].append(np.asarray(r[col], float))
+        out = {k: np.concatenate(v) for k, v in keep.items()}
+    np.savez(out_npz, total_generated=float(A["total_generated"]),
+             total_analysis_time=float(A["total_analysis_time"]), n_events=n,
+             searches=np.array(searches), snr_thr=snr_thr, far_thr=far_thr, **out)
+    return out_npz
+
+
+DIR_ISO, DIR_FIELD, DIR_VMF = 0, 1, 2
+
+
+class InjectionSelection9D:
+    """mu = (T/N_gen) sum_found weights_i rho(m1, m2, a1, a2, c1, c2 | theta) p(z|kappa)
+    / p_draw(m1, m2, z, a1, t1, phi1, a2, t2, phi2), with population azimuths uniform and
+    p(t) = p(cos t) sin t. rho per direction-law group is a CIC deposit of the draws in
+    (ln m1, ln m2, a1, a2) times the group's analytic tilt density."""
+
+    def __init__(self, npz, combos, kappa_vmf=50.0, lnm_lo=math.log(2.0), lnm_hi=math.log(600.0),
+                 n_m=100, n_a=11):
+        d = np.load(npz)
+        self.T_obs_years = float(d["total_analysis_time"]) / (365.25 * 86400.0)
+        self.NG = float(d["total_generated"])
+        m1, m2 = np.asarray(d["m1"]), np.asarray(d["m2"])
+        big, small = np.maximum(m1, m2), np.minimum(m1, m2)
+        swap = m2 > m1
+        a1 = np.where(swap, d["a2"], d["a1"]); a2 = np.where(swap, d["a1"], d["a2"])
+        t1 = np.where(swap, d["t2"], d["t1"]); t2 = np.where(swap, d["t1"], d["t2"])
+        self.c1, self.c2 = jnp.asarray(np.cos(t1)), jnp.asarray(np.cos(t2))
+        self.z = jnp.asarray(d["z"]); self.n_inj = len(m1)
+        self.base = jnp.asarray(np.log(d["weights"]) - d["lnpdraw"] - np.log(big) - np.log(small)
+                                + np.log(np.sin(t1)) + np.log(np.sin(t2)) - 2 * math.log(2 * math.pi))
+        self.lo, self.hm, self.n_m = lnm_lo, (lnm_hi - lnm_lo) / (n_m - 1), n_m
+        self.ha, self.n_a = 1.0 / (n_a - 1), n_a
+        self.combos = [tuple(c) for c in combos]; self.kvmf = float(kappa_vmf)
+        self._idx, self._frac = self._coords(np.log(big), np.log(small), a1, a2)
+
+    def _u(self, l1, l2, a1, a2, xp=np):
+        um = lambda l: xp.clip((l - self.lo) / self.hm, 0, self.n_m - 1 - 1e-9)
+        ua = lambda a: xp.clip(a / self.ha, 0, self.n_a - 1 - 1e-9)
+        return um(l1), um(l2), ua(a1), ua(a2)
+
+    def _coords(self, l1, l2, a1, a2):
+        us = self._u(l1, l2, a1, a2)
+        idx = tuple(jnp.asarray(np.floor(u).astype(np.int32)) for u in us)
+        frac = tuple(jnp.asarray(u - np.floor(u)) for u in us)
+        return idx, frac
+
+    def _deposit(self, rows, w):
+        l1, l2 = jnp.log(rows[:, 0]), jnp.log(rows[:, 1])
+        a1 = jnp.linalg.norm(rows[:, 2:5], axis=1); a2 = jnp.linalg.norm(rows[:, 5:8], axis=1)
+        us = self._u(l1, l2, a1, a2, jnp)
+        idx = [jnp.floor(u).astype(jnp.int32) for u in us]; fr = [u - jnp.floor(u) for u in us]
+        G = jnp.zeros((self.n_m, self.n_m, self.n_a, self.n_a))
+        for b in range(16):
+            bits = [(b >> k) & 1 for k in range(4)]
+            ww = w
+            for k in range(4):
+                ww = ww * (fr[k] if bits[k] else 1 - fr[k])
+            G = G.at[idx[0] + bits[0], idx[1] + bits[1], idx[2] + bits[2], idx[3] + bits[3]].add(ww)
+        return G / (self.hm ** 2 * self.ha ** 2)
+
+    def _interp(self, G):
+        idx, fr = self._idx, self._frac
+        v = 0.0
+        for b in range(16):
+            bits = [(b >> k) & 1 for k in range(4)]
+            ww = 1.0
+            for k in range(4):
+                ww = ww * (fr[k] if bits[k] else 1 - fr[k])
+            v = v + ww * G[idx[0] + bits[0], idx[1] + bits[1], idx[2] + bits[2], idx[3] + bits[3]]
+        return v
+
+    def _log_dir(self, code, c, beta):
+        if code == DIR_ISO:
+            return jnp.full_like(c, -math.log(2.0))
+        if code == DIR_FIELD:
+            return jnp.log1p(beta * c) - math.log(2.0)
+        k = self.kvmf
+        return math.log(k) + k * (c - 1.0) - math.log(-math.expm1(-2 * k))
+
+    def log_v(self, rows, log_w, kappa, beta=0.0):
+        w = jnp.exp(log_w)
+        d1, d2 = rows[:, 8], rows[:, 9]
+        terms = []
+        for c1, c2 in self.combos:
+            sel = ((d1 == c1) & (d2 == c2)).astype(w.dtype)
+            rho = self._interp(self._deposit(rows, w * sel))
+            terms.append(jnp.log(jnp.maximum(rho, 1e-300)) + self._log_dir(c1, self.c1, beta)
+                         + self._log_dir(c2, self.c2, beta))
+        return logsumexp(jnp.stack(terms), 0) + log_pz(self.z, kappa) + self.base
+
+    def log_mu(self, rows, log_w, kappa, beta=0.0):
+        return math.log(self.T_obs_years / self.NG) + logsumexp(self.log_v(rows, log_w, kappa, beta))
+
+    def diagnostics(self, rows, log_w, kappa, n_obs, beta=0.0):
+        lv = self.log_v(rows, log_w, kappa, beta); c = self.T_obs_years / self.NG
+        s1 = jnp.exp(logsumexp(lv)); s2 = jnp.exp(logsumexp(2 * lv))
+        mu = c * s1; var = c * c * s2 - mu * mu / self.NG
+        return dict(mu=float(mu), neff=float(s1 * s1 / s2), sd_mu=float(jnp.sqrt(jnp.maximum(var, 0.0))),
+                    mc_var_lnL=float(n_obs ** 2 * var / mu ** 2), n_found=self.n_inj)
