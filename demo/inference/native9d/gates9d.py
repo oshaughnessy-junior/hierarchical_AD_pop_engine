@@ -307,7 +307,8 @@ def _v3_point():
     fin = conv(dict(r["final_proposal"]))
     st1 = conv(dict(r["final_proposal"], m_max=40.06588276174, spin=0.09186964587369333, mu_B=9.03301312911658,
                     sig_B=1.881937146108809, lam_B=0.11038998940207631, beta_B=0.99999871))
-    return th, {"final": fin, "stage1": st1}, r
+    mix = lambda f: {k: (fin[k] + f * (st1[k] - fin[k]) if isinstance(fin[k], float) else fin[k]) for k in fin}
+    return th, {"final": fin, "stage1": st1, "half": mix(0.5), "quarter": mix(0.25)}, r
 
 
 def gnoise3(H, out, n_seed, nodes, keys=(11, 202, 3003), props=("final", "stage1"), tag="gn3", log_r=None):

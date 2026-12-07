@@ -751,7 +751,7 @@ def main():
     p.add_argument("--key", type=int, default=11, help="cascade sampler key (M.SAMPLER_KEY)")
     p.add_argument("--keys", type=int, nargs="+", default=[11, 202, 3003],
                    help="reeval keys (n_seed 8000 realizations are all fresh)")
-    p.add_argument("--heldout-keys", type=int, nargs="+", default=[202, 3003, 40004],
+    p.add_argument("--heldout-keys", type=int, nargs="*", default=[202, 3003, 40004],
                    help="fresh cascade keys evaluated at the MAP at the fit n_seed")
     p.add_argument("--catalog", default=os.path.join(WS, "inputs/full_o3_o4a_o4b_catalog_NAL_exNSBH_etafix.npz"))
     p.add_argument("--pdet-grid", default=os.path.join(WS, "inputs/mass_pdet_grid_kappa2.7.npz"))
