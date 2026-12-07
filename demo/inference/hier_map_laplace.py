@@ -444,6 +444,14 @@ def laplace(B, theta, logL):
         e = np.zeros(d); e[i] = 1.0
         H[:, i] = np.asarray(hv(th, jnp.asarray(e)))
     H = 0.5 * (H + H.T)
+    widths = np.array([bounds[k][1] - bounds[k][0] for k in names])
+    if not np.all(np.isfinite(H)):     # e.g. native9d beta_B on its edge: no Laplace estimate
+        lo = np.array([bounds[k][0] for k in names]); hi = np.array([bounds[k][1] for k in names])
+        rail = [k for i, k in enumerate(names) if min(theta[i] - lo[i], hi[i] - theta[i]) < 0.01 * widths[i]]
+        bad = [names[i] for i in range(d) if not np.all(np.isfinite(H[i]))]
+        return dict(hessian=np.where(np.isfinite(H), H, np.nan).tolist(), negH_eigs=None, negH_pd=False,
+                    lnZ_laplace=float("nan"), lnZ_laplace_bdy=float("nan"), railing=rail, laplace_sigma=None,
+                    ln_prior=-float(np.sum(np.log(widths))), hessian_nonfinite=bad)
     negH = -H
     ev = np.linalg.eigvalsh(negH)
     pd = bool(np.all(ev > 0))
@@ -764,7 +772,7 @@ def main():
     p.add_argument("--likelihood", default="nal3d", choices=["nal3d", "native4d", "native9d"])
     p.add_argument("--native9d-tables", default=os.path.join(WS, "native9d-scratch/tables/native9d_events.npz"))
     p.add_argument("--native9d-injections", default=os.path.join(WS, "native9d-scratch/tables/o1o4b_found_polar.npz"))
-    p.add_argument("--native9d-nodes", type=int, default=16)
+    p.add_argument("--native9d-nodes", type=int, default=32, help="GL nodes in log Mc_det per event (32: per-event error < 0.03 vs 64 nodes)")
     p.add_argument("--native9d-workers", type=int, default=8, help="processes for the per-build z integrals")
     p.add_argument("--kappa", type=float, default=2.7, help="native4d: fixed redshift-evolution index "
                    "(with --free-kappa: the starting value)")

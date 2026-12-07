@@ -123,7 +123,7 @@ def g1_g3(H, out, n_seed, nodes, f_dep_map, g2_events):
     out["G1_G3"] = res
 
 
-def gbias(B, theta, lse16, n_events=40, nodes=64, widen=0.5):
+def gbias(B, theta, lse16, n_events=40, nodes=64, widen=0.5, ladder=()):
     """Event terms at the production nodes vs 64 nodes on windows widened by `widen` x span per side."""
     import native9d_population as NP9
     tab = B["tables"]
@@ -136,13 +136,25 @@ def gbias(B, theta, lse16, n_events=40, nodes=64, widen=0.5):
                                              B["rows0"], B["kappa"], nodes=nodes, workers=8,
                                              padding_rows=B["padding"], events=pick, windows=(lo, hi))
     lw = B["comb"](**{**dict(zip(B["names"], np.asarray(theta).tolist())), **B["consts"]})[1]
-    d, _ = NP9.event_terms(jnp.asarray(np.where(np.isfinite(logI), logI, NP9._MASKED)), lw)
+    d, ess = NP9.event_terms(jnp.asarray(np.where(np.isfinite(logI), logI, NP9._MASKED)), lw)
     d = np.asarray(d)
-    diff = {tab.names[i]: float(lse16[i] - d[i]) for i in pick}
-    v = np.array(list(diff.values()))
-    return dict(nodes_ref=nodes, widen=widen, n_events=len(pick), max_abs=float(np.abs(v).max()),
-                mean=float(v.mean()), sum=float(v.sum()), per_event_extrapolated_total=float(v.mean() * len(tab.names)),
-                worst={k: diff[k] for k in sorted(diff, key=lambda k: -abs(diff[k]))[:5]}, seconds=time.time() - t0)
+
+    def summary(lse):
+        diff = {tab.names[i]: float(lse[i] - d[i]) for i in pick}
+        v = np.array(list(diff.values()))
+        return dict(max_abs=float(np.abs(v).max()), mean=float(v.mean()), sum=float(v.sum()),
+                    per_event_extrapolated_total=float(v.mean() * len(tab.names)),
+                    worst={k: diff[k] for k in sorted(diff, key=lambda k: -abs(diff[k]))[:5]})
+    out = dict(nodes_ref=nodes, widen=widen, n_events=len(pick), production=summary(lse16),
+               ref_ess_min=float(np.asarray(ess)[pick].min()))
+    for k in ladder:                    # same production window, k nodes
+        lk, _ = NP9.precompute_log_I_parallel(os.path.join(WS, "native9d-scratch/tables/native9d_events.npz"), tab,
+                                              B["rows0"], B["kappa"], nodes=k, workers=8,
+                                              padding_rows=B["padding"], events=pick)
+        dk, _ = NP9.event_terms(jnp.asarray(np.where(np.isfinite(lk), lk, NP9._MASKED)), lw)
+        out["nodes_%d" % k] = summary(np.asarray(dk))
+    out["seconds"] = time.time() - t0
+    return out
 
 
 def g2(H, B, th, events):
@@ -162,6 +174,13 @@ def g2(H, B, th, events):
     lw0 = B["comb"](**{**{k: th[k] for k in names}, **B["consts"]})[1]
     lw1 = B["comb"](**{**{k: th_alt[k] for k in names}, **B["consts"]})[1]
     rowsout = {}
+    common = [n for n in names9 if n in names4]
+    if sum(e in common for e in events) < 10:          # fill from the overlap, spread in Mc window
+        rest = [n for n in common if n not in events]
+        cen = np.array([B["tables"].lo[names9.index(n)] + B["tables"].hi[names9.index(n)] for n in rest])
+        add = [rest[i] for i in np.argsort(cen)[np.linspace(0, len(rest) - 1, 10).astype(int)]]
+        events = [e for e in events if e in common] + add
+        events = events[:10]
     for ev in events:
         if ev not in names4 or ev not in names9:
             continue
@@ -198,8 +217,47 @@ def g4(H, out, n_seed, nodes):
         res[lab] = dict(first_s=t2 - t1, second_s=t3 - t2)
     gv = np.asarray(g(theta))
     res["grad_finite"] = bool(np.all(np.isfinite(gv)))
-    res["grad"] = dict(zip(B["names"], gv.tolist()))
+    res["grad_values"] = dict(zip(B["names"], gv.tolist()))
     out["G4"] = res
+    print(json.dumps(res, indent=1), flush=True)
+
+
+def gtime(H, out, n_seed):
+    """Per-component timing at n_seed (no z precompute): sampler, selection, event-term sum; 9D vs 4D sampler."""
+    import spin9d_samplers as S9, native9d_build as NB, native9d_population as NP9
+    th, r = mapped_theta(H, "NULL")
+    args = make_args(n_seed, 16, r["f_dep"])
+    H.SPIN9D = True
+    pl = H.load_pl(); prop = H.prop_ref_from("NULL", th)
+    H.configure(pl, "NULL", r["f_dep"], 11, prop)
+    comb, nA = S9.make_combined_9d(pl, n_seed, r["n_b"])
+    names = sorted(th); consts = dict(alpha_A=0.0, v_esc=1000.0)
+    theta = jnp.asarray([th[k] for k in names])
+    unpack = lambda t: {**{k: t[i] for i, k in enumerate(names)}, **consts}
+    sel = NB.injsel(args, NB.combos_for(pl))
+    rows, lw = comb(**unpack(theta)); N = rows.shape[0]
+    LI = jnp.asarray(np.random.default_rng(0).normal(-5, 3, (259, N)))
+    fns = {
+        "sampler": lambda t: jnp.sum(comb(**unpack(t))[1]),
+        "selection": lambda t: sel.log_mu(rows, comb(**unpack(t))[1], 2.7, t[names.index("beta_B")]),
+        "selection_only": lambda t: sel.log_mu(rows, lw + 0.0 * t[0], 2.7, t[names.index("beta_B")]),
+        "event_sum_only": lambda t: jnp.sum(logsumexp(lw[None, :] + 0.0 * t[0] + LI, 1)),
+    }
+    res = dict(n_seed=n_seed, n_draws=int(N), n_injections=sel.n_inj)
+    for lab, fn in fns.items():
+        for mode, F in (("value", jax.jit(fn)), ("grad", jax.jit(jax.grad(fn)))):
+            jax.block_until_ready(F(theta)); t1 = time.time(); jax.block_until_ready(F(theta))
+            res[lab + "_" + mode + "_s"] = time.time() - t1
+    # the committed 4D sampler at the same n_seed, for scale
+    H.SPIN9D = False
+    pl4 = H.load_pl(); H.configure(pl4, "NULL", r["f_dep"], 11, dict(alpha=0.0, m_max=th["m_max_A"], spin=th["spin_chi"]))
+    comb4, _ = pl4.make_combined_pl(n_seed, r["n_b"])
+    th4 = dict(r["theta_map"]); names4 = sorted(th4); t4 = jnp.asarray([th4[k] for k in names4])
+    f4 = lambda t: jnp.sum(comb4(**{**{k: t[i] for i, k in enumerate(names4)}, **consts})[1])
+    for mode, F in (("value", jax.jit(f4)), ("grad", jax.jit(jax.grad(f4)))):
+        jax.block_until_ready(F(t4)); t1 = time.time(); jax.block_until_ready(F(t4))
+        res["sampler4d_" + mode + "_s"] = time.time() - t1
+    out["timing_breakdown"] = res
     print(json.dumps(res, indent=1), flush=True)
 
 
@@ -219,8 +277,18 @@ def main():
         g0(H, out)
     if "g1" in a.gates:
         g1_g3(H, out, a.n_seed, a.nodes, None, a.g2_events)
+    if "gq" in a.gates:                 # G2 and the node ladder on one NULL build
+        th, r = mapped_theta(H, "NULL")
+        B, theta, args = build_at(H, "NULL", th, a.n_seed, r["n_b"], a.nodes, r["f_dep"])
+        lse, ess = B["event_diag"](theta)
+        out["G2"] = g2(H, B, th, a.g2_events)
+        print(json.dumps(out["G2"], indent=1), flush=True)
+        out["quadrature_bias"] = gbias(B, theta, lse, ladder=(24, 32, 48))
+        print(json.dumps(out["quadrature_bias"], indent=1), flush=True)
     if "g4" in a.gates:
         g4(H, out, a.n_seed, a.nodes)
+    if "gt" in a.gates:
+        gtime(H, out, a.n_seed)
     json.dump(out, open(a.out, "w"), indent=1)
 
 
