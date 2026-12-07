@@ -17,11 +17,12 @@ time (the cascade proposal PL_PROP_REF and the field reference B9_REF). The
 hyperparameters enter through the importance weights. A build can therefore integrate
 each event over redshift once and reuse it (native9d_population.precompute_log_I).
 
-Spin laws (user choice, 2026-12-06):
-  field B, Bmix   magnitude a ~ bounded exponential on [0, 1] with scale lam_B,
-                  p(a) = exp(-a/lam)/(lam (1 - exp(-1/lam))); cos t ~ (1 + beta_B c)/2;
-                  azimuth uniform; both components share (lam_B, beta_B).
-  channel C       same magnitude law at a fixed scale C9_LAM[kind]; isotropic tilts.
+Spin laws (user choice 2026-12-06; CIT run_population9 parameterisation 2026-12-07):
+  field B, Bmix   magnitude a on [0, AMAX = 0.99] with p(a) ~ exp(slope_B a)
+                  (slope_B in (-18, 12); mean magnitude derived); cos t ~ (1 + dipole_B c)/2
+                  (dipole_B in (-0.999, 0.999)); azimuth uniform; both components share.
+                  Masses: truncated normal (mu_B, sig_B) on [FIELD_MLO, FIELD_MHI].
+  channel C       same magnitude law at a fixed slope C9_SLOPE[kind]; isotropic tilts.
   natal A,        natal magnitude from the committed truncnorm(0, spin_chi); every
   remnants        merger draws isotropic tilts and uniform azimuths, and the remnant
                   spin and kick come from the vector path of particle_mc_jax_soft.
@@ -42,11 +43,52 @@ C9_KEY = jax.random.PRNGKey(20261207)
 AS_G1_KAPPA = 50.0                      # B_b first-generation tilt concentration
 # channel-C magnitude scales chosen so the isotropic chi_eff sd equals C_CHI_SIG
 # (0.2 for B_c, 0.1 for B_d); set by calibrate_c9_lam() and recorded in DESIGN9.md.
-C9_LAM = {"pl": None, "gauss": None}
+C9_LAM = {"pl": None, "gauss": None}      # superseded by C9_SLOPE (kept for the v2 notes)
+C9_SLOPE = {"pl": None, "gauss": None}
+AMAX = 0.99
+FIELD_MLO, FIELD_MHI = 5.05, 69.3       # = the committed clip range M_MIN*1.01, M_MAX*0.99
 BENIGN = np.array([10.0, 8.0, 0.1, 0.0, 0.1, 0.0, 0.1, 0.1, 0.0, 0.0])
 
 
 # ---- spin laws ------------------------------------------------------------------
+def _slope_safe(s):
+    small = jnp.abs(s) < 1e-4
+    return small, jnp.where(small, 1e-4, s)
+
+
+def log_p_mag_slope(a, s):
+    """p(a) ~ exp(s a) on [0, AMAX]; -inf outside."""
+    small, ss = _slope_safe(s)
+    x = s * AMAX
+    logZ = jnp.where(small, math.log(AMAX) + jnp.log1p(x / 2 + x * x / 6),
+                     jnp.log(jnp.abs(jnp.expm1(ss * AMAX))) - jnp.log(jnp.abs(ss)))
+    return jnp.where((a >= 0) & (a <= AMAX), s * a - logZ, -jnp.inf)
+
+
+def draw_mag_slope(u, s):
+    small, ss = _slope_safe(s)
+    return jnp.where(small, u * AMAX * (1 + s * AMAX * (1 - u) / 2), jnp.log1p(u * jnp.expm1(ss * AMAX)) / ss)
+
+
+def mean_mag_slope(s):
+    """E[a] for slope s (numpy)."""
+    a = np.linspace(0, AMAX, 20001); p = np.exp(s * a - max(s * AMAX, 0)); p /= np.trapezoid(p, a)
+    return float(np.trapezoid(a * p, a))
+
+
+def mag_moments_slope(s):
+    a = np.linspace(0, AMAX, 20001); p = np.exp(s * a - max(s * AMAX, 0)); p /= np.trapezoid(p, a)
+    return float(np.trapezoid(a * p, a)), float(np.trapezoid(a * a * p, a))
+
+
+def calibrate_c9_slope(chi_sig, qa, qb, n=400000, seed=0):
+    """slope with isotropic-tilt chi_eff sd = chi_sig for q ~ Beta(qa, qb)."""
+    from scipy.optimize import brentq
+    q = np.random.default_rng(seed).beta(qa, qb, n)
+    k = float(np.mean((1 + q * q) / (1 + q) ** 2))
+    return brentq(lambda s: math.sqrt(mag_moments_slope(s)[1] / 3 * k) - chi_sig, -60.0, 12.0)
+
+
 def log_p_mag(a, lam):
     """bounded exponential on [0, 1], scale lam."""
     return -a / lam - jnp.log(lam) - jnp.log(-jnp.expm1(-1.0 / lam))
@@ -186,29 +228,28 @@ def make_sampler_alignedseed_9d(pl, n_seed, exact=None):
 # ---- field B: Gaussian masses, component spins (importance weighted) -----------
 def _field_spin_draws(key, n, ref):
     k = [jax.random.fold_in(key, i) for i in range(3)]
-    a = draw_mag(jax.random.uniform(k[0], (n, 2), minval=1e-12, maxval=1.0), ref["lam_B"])
-    c = draw_cos(jax.random.uniform(k[1], (n, 2)), ref["beta_B"])
+    a = draw_mag_slope(jax.random.uniform(k[0], (n, 2), minval=1e-12, maxval=1.0), ref["slope_B"])
+    c = draw_cos(jax.random.uniform(k[1], (n, 2)), ref["dipole_B"])
     phi = 2 * math.pi * jax.random.uniform(k[2], (n, 2))
-    log_q = jnp.sum(log_p_mag(a, ref["lam_B"]) + log_p_cos(c, ref["beta_B"]), 1)
+    log_q = jnp.sum(log_p_mag_slope(a, ref["slope_B"]) + log_p_cos(c, ref["dipole_B"]), 1)
     return a, c, phi, log_q
 
 
 def make_channelB_9d(pl, n_b, ref):
-    """masses m_k = clip(mu_r + sig_r z_k) (frozen z, proposal = target at ref); the IS
-    weight uses the unclipped Gaussian ratio, as the clipped reparametrisation implies."""
-    M = pl.M
-    z_m = jax.random.normal(jax.random.fold_in(FIELD9_KEY, 0), (n_b, 2))
-    m_raw = ref["mu_B"] + ref["sig_B"] * z_m
-    m = jnp.clip(m_raw, M.M_MIN * 1.01, M.M_MAX * 0.99)
+    """masses: truncated normal on [FIELD_MLO, FIELD_MHI] drawn at ref, importance weighted to
+    (mu_B, sig_B); spins drawn at ref and weighted to (slope_B, dipole_B). These draws feed the
+    selection only; the event terms of this channel use event-targeted draws (native9d_targeted)."""
+    u_m = jax.random.uniform(jax.random.fold_in(FIELD9_KEY, 0), (n_b, 2))
+    m = pl._tn_draw(u_m, ref["mu_B"], ref["sig_B"], FIELD_MLO, FIELD_MHI)
+    log_qm = jnp.sum(pl._tn_logpdf_trunc(m, ref["mu_B"], ref["sig_B"], FIELD_MLO, FIELD_MHI), 1)
     a, c, phi, log_qs = _field_spin_draws(jax.random.fold_in(FIELD9_KEY, 1), n_b, ref)
-    log_qm = jnp.sum(_jn.logpdf(m_raw, ref["mu_B"], ref["sig_B"]), 1)
     s_a, s_b = vec(a[:, 0], c[:, 0], phi[:, 0]), vec(a[:, 1], c[:, 1], phi[:, 1])
     m1, m2, s1, s2 = _sorted_pair(m[:, 0], m[:, 1], s_a, s_b)
     rows = _rows(m1, m2, s1, s2, 1.0, 1.0)
 
-    def sampler_B(mu_B, sig_B, lam_B, beta_B, log_R_B):
-        lp = (jnp.sum(_jn.logpdf(m_raw, mu_B, sig_B), 1)
-              + jnp.sum(log_p_mag(a, lam_B) + log_p_cos(c, beta_B), 1))
+    def sampler_B(mu_B, sig_B, slope_B, dipole_B, log_R_B):
+        lp = (jnp.sum(pl._tn_logpdf_trunc(m, mu_B, sig_B, FIELD_MLO, FIELD_MHI), 1)
+              + jnp.sum(log_p_mag_slope(a, slope_B) + log_p_cos(c, dipole_B), 1))
         lw = lp - log_qm - log_qs
         return rows, lw - logsumexp(lw) + log_R_B
     return sampler_B
@@ -241,35 +282,42 @@ def make_channelB_mix_9d(pl, n_b, ref):
         log_pk = pl._tn_logpdf_trunc(m, mu, sig, lo, hi)
         return jnp.logaddexp(jnp.log1p(-f_peak) + log_pl, jnp.log(f_peak) + log_pk)
 
-    def sampler(mu_B, sig_B, lam_B, beta_B, log_R_B, f_peakB, alpha_B):
+    def sampler(mu_B, sig_B, slope_B, dipole_B, log_R_B, f_peakB, alpha_B):
         lw = (jnp.sum(log_p_mix(m_prop, f_peakB, mu_B, sig_B, alpha_B) - log_q_m, 1)
-              + jnp.sum(log_p_mag(a, lam_B) + log_p_cos(c, beta_B), 1) - log_qs)
+              + jnp.sum(log_p_mag_slope(a, slope_B) + log_p_cos(c, dipole_B), 1) - log_qs)
         return rows, lw - logsumexp(lw) + log_R_B
     return sampler
 
 
 # ---- channel C (B_c pl, B_d gauss): fixed magnitude scale, isotropic tilts -----
+def c_mass_bounds(pl):
+    return (pl.M.M_MIN * 1.2, pl.M_MAX_PROP * 0.99)
+
+
 def make_channelC_9d(pl, n_c):
-    M = pl.M
-    lam = C9_LAM[pl.CHANNEL_C]
-    if lam is None:
-        raise ValueError("C9_LAM not set for channel C kind " + pl.CHANNEL_C)
+    """pl: m1 ~ m^-C_ALPHA on [C_MLO, C_MHI]; gauss: m1 ~ truncnorm(mu_C, sig_C) on c_mass_bounds
+    (inverse CDF of frozen uniforms, so positions move smoothly with mu_C, sig_C); m2 = q m1 with
+    q ~ Beta(C_QA, C_QB), no clip. Spins: slope C9_SLOPE[kind], isotropic tilts. Feeds the
+    selection; event terms use native9d_targeted."""
+    s_c = C9_SLOPE[pl.CHANNEL_C]
+    if s_c is None:
+        raise ValueError("C9_SLOPE not set for channel C kind " + pl.CHANNEL_C)
     u_m = jax.random.uniform(pl.C_KEY, (n_c,))
-    z_m = jax.random.normal(jax.random.fold_in(pl.C_KEY, 1), (n_c,))
     q_c = jax.random.beta(jax.random.fold_in(pl.C_KEY, 2), pl.C_QA, pl.C_QB, (n_c,))
     k = [jax.random.fold_in(C9_KEY, i) for i in range(3)]
-    a = draw_mag(jax.random.uniform(k[0], (n_c, 2), minval=1e-12, maxval=1.0), lam)
+    a = draw_mag_slope(jax.random.uniform(k[0], (n_c, 2), minval=1e-12, maxval=1.0), s_c)
     c = 2.0 * jax.random.uniform(k[1], (n_c, 2)) - 1.0
     phi = 2 * math.pi * jax.random.uniform(k[2], (n_c, 2))
     s1, s2 = vec(a[:, 0], c[:, 0], phi[:, 0]), vec(a[:, 1], c[:, 1], phi[:, 1])
+    lo, hi = c_mass_bounds(pl)
 
     def sampler_C(mu_C, sig_C, log_R_C):
         if pl.CHANNEL_C == "pl":
             a1 = 1.0 - pl.C_ALPHA
             m1 = (pl.C_MLO ** a1 + u_m * (pl.C_MHI ** a1 - pl.C_MLO ** a1)) ** (1.0 / a1)
         else:
-            m1 = jnp.clip(mu_C + sig_C * z_m, M.M_MIN * 1.2, pl.M_MAX_PROP * 0.99)
-        m2 = jnp.clip(q_c * m1, M.M_MIN * 1.01, m1)
+            m1 = pl._tn_draw(u_m, mu_C, sig_C, lo, hi)
+        m2 = q_c * m1
         return _rows(m1, m2, s1, s2, 0.0, 0.0), jnp.full((n_c,), log_R_C - math.log(n_c))
     return sampler_C
 
@@ -291,13 +339,13 @@ def make_combined_9d(pl, n_seed_A, n_b):
         samp_C = make_sampler_alignedseed_9d(
             pl, pl.N_C, exact=(pl.AS_MU_C, pl.AS_SIG_C, pl.AS_CHIMU_C, pl.AS_CHISIG_C) if pl.AS_C_PROP_EXACT else None)
 
-    def combined(*, alpha_A, m_max_A, spin_chi, mu_B, sig_B, lam_B, beta_B, log_R_A, log_R_B, v_esc,
+    def combined(*, alpha_A, m_max_A, spin_chi, mu_B, sig_B, slope_B, dipole_B, log_R_A, log_R_B, v_esc,
                  log_R_C=None, mu_C=None, sig_C=None, f_peakB=None, alpha_B=None):
         sA, lwA = samp_A(alpha_A, m_max_A, spin_chi, M.KERNEL_A, M.KERNEL_B, log_R_A, v_esc)
         if pl.CHANNEL_B_MIX:
-            sB, lwB = samp_B(mu_B, sig_B, lam_B, beta_B, log_R_B, f_peakB, alpha_B)
+            sB, lwB = samp_B(mu_B, sig_B, slope_B, dipole_B, log_R_B, f_peakB, alpha_B)
         else:
-            sB, lwB = samp_B(mu_B, sig_B, lam_B, beta_B, log_R_B)
+            sB, lwB = samp_B(mu_B, sig_B, slope_B, dipole_B, log_R_B)
         S, L = [sA, sB], [lwA, lwB]
         if pl.CHANNEL_C in ("pl", "gauss"):
             sC, lwC = samp_C(mu_C, sig_C, log_R_C); S.append(sC); L.append(lwC)
@@ -306,7 +354,10 @@ def make_combined_9d(pl, n_seed_A, n_b):
             S.append(sC); L.append(lwC)
         return jnp.concatenate(S, 0), jnp.concatenate(L, 0)
     sA0, _ = samp_A(2.0, 50.0, 0.1, M.KERNEL_A, M.KERNEL_B, 0.0, M.V_ESC)
-    return combined, int(sA0.shape[0])
+    nA = int(sA0.shape[0])
+    combined.layout = dict(nA=nA, nB=int(n_b), nC=int(pl.N_C) if samp_C is not None else 0,
+                           cascade_C=pl.CHANNEL_C == "alignedseed")
+    return combined, nA
 
 
 def chieff(rows):
@@ -314,10 +365,10 @@ def chieff(rows):
     return (m1 * rows[:, 4] + m2 * rows[:, 7]) / (m1 + m2)
 
 
-def field_chieff_moments(lam, beta, q):
+def field_chieff_moments(slope, beta, q):
     """Analytic mean and sd of chi_eff for the field law at mass ratios q (array):
     chi_eff = (a1 c1 + q a2 c2)/(1 + q), components iid."""
-    Ea, Ea2 = mag_moments(lam)
+    Ea, Ea2 = mag_moments_slope(slope)
     Ec, Ec2 = beta / 3.0, 1.0 / 3.0
     m1x = Ea * Ec; m2x = Ea2 * Ec2
     mean = m1x                                  # (1 + q) m1x / (1 + q)
@@ -335,10 +386,10 @@ def map_chi_gaussian(mu_chi, sig_chi, mu_B, sig_B, n=200000, seed=0):
     q = m.min(1) / m.max(1)
 
     def loss(p):
-        lam, beta = math.exp(p[0]), math.tanh(p[1])
-        mean, sd = field_chieff_moments(lam, beta, q)
+        slope, beta = 15.0 * math.tanh(p[0]) - 3.0, 0.999 * math.tanh(p[1])
+        mean, sd = field_chieff_moments(slope, beta, q)
         return (mean - mu_chi) ** 2 + (sd - sig_chi) ** 2
-    best = min((minimize(loss, [math.log(l0), b0], method="Nelder-Mead",
+    best = min((minimize(loss, [s0, b0], method="Nelder-Mead",
                          options=dict(xatol=1e-8, fatol=1e-14, maxiter=4000))
-                for l0 in (0.05, 0.2, 0.5) for b0 in (-1.0, 0.0, 1.0)), key=lambda r: r.fun)
-    return float(math.exp(best.x[0])), float(math.tanh(best.x[1]))
+                for s0 in (-0.5, 0.0, 0.5) for b0 in (-1.0, 0.0, 1.0)), key=lambda r: r.fun)
+    return float(15.0 * math.tanh(best.x[0]) - 3.0), float(0.999 * math.tanh(best.x[1]))

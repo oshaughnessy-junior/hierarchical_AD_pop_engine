@@ -46,6 +46,7 @@ def make_args(n_seed, nodes, f_dep):
         likelihood="native9d", kappa=2.7, f_dep=f_dep, native9d_nodes=nodes,
         native9d_tables=os.path.join(WS, "native9d-scratch/tables/native9d_events.npz"), native9d_workers=8,
         native9d_injections=os.path.join(WS, "native9d-scratch/tables/o1o4b_found_polar.npz"),
+        native9d_targeted=os.path.join(WS, "native9d-scratch/tables/targeted_8192.npz"),
         catalog=os.path.join(WS, "inputs/full_o3_o4a_o4b_catalog_NAL_exNSBH_etafix.npz"),
         event_subset="all", selection="grid", n_seed=n_seed)
 
@@ -261,12 +262,112 @@ def gtime(H, out, n_seed):
     print(json.dumps(res, indent=1), flush=True)
 
 
+def gnoise(H, out, n_seed, nodes, keys=(11, 202, 3003), tag="gn"):
+    """Noise decomposition at the NULL smoke MAP: per-event log I_i split by channel, for each
+    (key, proposal). Proposals: the smoke run's final proposal and its stage-1 proposal."""
+    import native9d_population as NP9
+    r = json.load(open(os.path.join(WS, "native9d-scratch/runs9d/smoke_map_NULL/result.json")))
+    th = dict(r["theta_map"])
+    props = {"final": r["final_proposal"],
+             "stage1": dict(r["final_proposal"], m_max=40.06588276174, spin=0.09186964587369333, mu_B=9.03301312911658,
+                            sig_B=1.881937146108809, lam_B=0.11038998940207631, beta_B=0.99999871)}
+    res = {}
+    for pname, prop in props.items():
+        for key in keys:
+            args = make_args(n_seed, nodes, r["f_dep"]); H.SPIN9D = True
+            B = H.build(args, "NULL", key, n_seed, r["n_b"], prop)
+            theta = jnp.asarray([th[k] for k in B["names"]])
+            rows, lw = B["comb"](**{**th, **B["consts"]})
+            LI = jnp.asarray(np.where(np.isfinite(B["logI"]), B["logI"], NP9._MASKED))
+            nA = B["nA"]; lw = np.asarray(lw)
+            a = lw[None, :] + np.asarray(LI)
+            from scipy.special import logsumexp as lse
+            tot, A, Bf = lse(a, 1), lse(a[:, :nA], 1), lse(a[:, nA:], 1)
+            ess = np.exp(2 * tot - lse(2 * a, 1))
+            essA = np.exp(2 * A - lse(2 * a[:, :nA], 1)); essB = np.exp(2 * Bf - lse(2 * a[:, nA:], 1))
+            L, (mu, muA) = jax.jit(B["parts"])(theta)
+            res["%s_k%d" % (pname, key)] = dict(lnL=float(L), mu=float(mu), muA=float(muA), logI=tot.tolist(),
+                                                logIA=A.tolist(), logIB=Bf.tolist(), ess=ess.tolist(),
+                                                essA=essA.tolist(), essB=essB.tolist())
+            print(pname, key, "lnL %.3f mu %.3f" % (float(L), float(mu)), flush=True)
+    res["names"] = B["tables"].names
+    out[tag] = res
+    json.dump(res, open(os.path.join(WS, "native9d-scratch/runs9d/%s_n%d.json" % (tag, n_seed)), "w"))
+
+
+def _v3_point():
+    """NULL smoke-MAP point and its two proposals, in the v3 (slope, dipole) parameters."""
+    r = json.load(open(os.path.join(WS, "native9d-scratch/runs9d/smoke_map_NULL/result.json")))
+    conv = lambda d: {**{k: v for k, v in d.items() if k not in ("lam_B", "beta_B")},
+                      "slope_B": -1.0 / d["lam_B"], "dipole_B": float(min(d["beta_B"], 0.999))}
+    th = conv(dict(r["theta_map"]))
+    fin = conv(dict(r["final_proposal"]))
+    st1 = conv(dict(r["final_proposal"], m_max=40.06588276174, spin=0.09186964587369333, mu_B=9.03301312911658,
+                    sig_B=1.881937146108809, lam_B=0.11038998940207631, beta_B=0.99999871))
+    return th, {"final": fin, "stage1": st1}, r
+
+
+def gnoise3(H, out, n_seed, nodes, keys=(11, 202, 3003), props=("final", "stage1"), tag="gn3", log_r=None):
+    """v3 noise decomposition: lnL and per-event channel terms for each (proposal, key)."""
+    th, P, r = _v3_point()
+    res = {}
+    for pname in props:
+        for key in keys:
+            args = make_args(n_seed, nodes, r["f_dep"]); H.SPIN9D = True
+            if log_r is not None:
+                H.LOG_R_RANGE = tuple(log_r)
+            B = H.build(args, "NULL", key, n_seed, r["n_b"], P[pname])
+            theta = jnp.asarray([th[k] for k in B["names"]])
+            L, (mu, muA) = jax.jit(B["parts"])(theta)
+            d = B["event_diag"](theta)
+            res["%s_k%d" % (pname, key)] = dict(lnL=float(L), mu=float(mu), muA=float(muA),
+                                                **{k: np.asarray(v).tolist() for k, v in d.items()})
+            print(pname, key, "lnL %.3f mu %.3f" % (float(L), float(mu)), flush=True)
+    res["names"] = B["tables"].names; res["theta"] = th
+    out[tag] = res
+    json.dump(res, open(os.path.join(WS, "native9d-scratch/runs9d/%s_n%d.json" % (tag, n_seed)), "w"))
+
+
+def gvalid(H, out, n_b=20000, nodes=32, n_events=40):
+    """Targeted field estimator vs z-quadrature over many shared field draws (same law), 40 events."""
+    import native9d_population as NP9, native9d_build as NB, spin9d_samplers as S9
+    th, P, r = _v3_point()
+    th["dipole_B"] = 0.4; th["slope_B"] = -3.9          # CIT-like interior point
+    args = make_args(3000, nodes, r["f_dep"]); H.SPIN9D = True
+    pl = H.load_pl(); prop = dict(P["final"], slope_B=th["slope_B"], dipole_B=th["dipole_B"])
+    H.configure(pl, "NULL", r["f_dep"], 11, prop)
+    tab = NB.tables(args); tt = NB.targeted(args, tab.names)
+    samp = S9.make_channelB_9d(pl, n_b, pl.B9_REF)
+    rows, lw = samp(th["mu_B"], th["sig_B"], th["slope_B"], th["dipole_B"], 0.0)
+    rows = np.asarray(rows); lw = np.asarray(lw)
+    span = tab.hi - tab.lo
+    pick = sorted(set(np.argsort(span)[np.linspace(0, len(span) - 1, n_events).astype(int)].tolist()))
+    logI, st = NP9.precompute_log_I_parallel(args.native9d_tables, tab, rows, 2.7, nodes=nodes, workers=8, events=pick)
+    from scipy.special import logsumexp as lse
+    a = lw[None, :] + np.where(np.isfinite(logI), logI, -np.inf)
+    quad = lse(a, 1); essq = np.exp(2 * quad - lse(2 * a, 1))
+    targ, esst = tt.field(pl, S9, {**th, "log_R_B": 0.0}, 2.7)
+    targ, esst = np.asarray(targ), np.asarray(esst)
+    rows_out = {tab.names[i]: dict(quad=float(quad[i]), targ=float(targ[i]), ess_quad=float(essq[i]),
+                                   ess_targ=float(esst[i]),
+                                   z=float((targ[i] - quad[i]) / np.sqrt(1 / max(essq[i], 1) + 1 / max(esst[i], 1))))
+                for i in pick}
+    zs = np.array([v["z"] for v in rows_out.values()])
+    res = dict(n_b=n_b, theta=th, mean_z=float(zs.mean()), rms_z=float(np.sqrt((zs ** 2).mean())),
+               max_abs_z=float(np.abs(zs).max()), events=rows_out)
+    out["G_targeted_vs_quadrature"] = res
+    print(json.dumps({k: v for k, v in res.items() if k != "events"}, indent=1), flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--gates", nargs="+", default=["g0", "g1"])
     ap.add_argument("--n-seed", type=int, default=3000)
     ap.add_argument("--nodes", type=int, default=16)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--keys", type=int, nargs="+", default=[11, 202, 3003])
+    ap.add_argument("--props", nargs="+", default=["final", "stage1"])
+    ap.add_argument("--tag", default="")
     ap.add_argument("--g2-events", nargs="*", default=[
         "GW190412", "GW190521", "GW190517_055101", "GW191109_010717", "GW200129_065458",
         "GW230627_015337", "GW231123_135430", "GW240615_160735", "GW241011_233834", "GW250114_082203"])
@@ -287,6 +388,12 @@ def main():
         print(json.dumps(out["quadrature_bias"], indent=1), flush=True)
     if "g4" in a.gates:
         g4(H, out, a.n_seed, a.nodes)
+    if "gn" in a.gates:
+        gnoise(H, out, a.n_seed, a.nodes)
+    if "gn3" in a.gates:
+        gnoise3(H, out, a.n_seed, a.nodes, keys=tuple(a.keys), props=tuple(a.props), tag="gn3_" + a.tag)
+    if "gv" in a.gates:
+        gvalid(H, out)
     if "gt" in a.gates:
         gtime(H, out, a.n_seed)
     json.dump(out, open(a.out, "w"), indent=1)

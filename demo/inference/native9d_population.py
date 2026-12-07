@@ -173,6 +173,120 @@ def precompute_log_I(tables, rows, kappa, nodes=16, chunk=16384, events=None, lo
                       s_per_point=(time.time() - t0) / max(n_pts, 1))
 
 
+def precompute_sparse(tables, rows, kappa0, nodes=32, chunk=16384, events=None, padding_rows=None,
+                      windows=None, prune=40.0):
+    """As precompute_log_I, but keep the per-node integrand so kappa can vary afterwards:
+    returns pair_i, pair_j (pairs with a finite integral), node_pair (index into pairs),
+    base (log integrand at kappa0, including log p(z|kappa0)) and l1pz = log(1 + z).
+    Nodes more than `prune` below their pair's maximum are dropped (kappa in [-1, 7]
+    changes node log weights relative to each other by at most 8 log 3.5 = 10)."""
+    rows = np.asarray(rows); N = len(rows)
+    x = rows_to_x(rows); mc = x[:, 0]
+    q = rows[:, 1] / rows[:, 0]
+    a1 = np.linalg.norm(rows[:, 2:5], axis=1); a2 = np.linalg.norm(rows[:, 5:8], axis=1)
+    pad = np.zeros(N, bool) if padding_rows is None else np.asarray(padding_rows)
+    gx, gw = np.polynomial.legendre.leggauss(nodes)
+    lnorm = float(log_norm_pz(kappa0))
+    ev_idx = range(len(tables.names)) if events is None else events
+    PI, PJ, NP_, BASE, L1 = [], [], [], [], []
+    npairs = 0; n_pts = 0; t0 = time.time()
+    f = _evaluator(chunk)
+    for i in ev_idx:
+        P = tables.params(i); Pj = N9.as_jax(P)
+        lo, hi = (tables.lo[i], tables.hi[i]) if windows is None else (windows[0][i], windows[1][i])
+        t = (lo + hi) / 2 + (hi - lo) / 2 * gx; lwt = np.log((hi - lo) / 2 * gw)
+        cand = (~pad & (mc * (1 + ZMAX_POP) >= math.exp(lo)) & (mc <= math.exp(hi))
+                & (q >= P["q_min"]) & (q <= P["q_max"]) & (a1 < P["caps"][0]) & (a2 < P["caps"][1]))
+        J = np.flatnonzero(cand)
+        if len(J) == 0:
+            continue
+        z = np.exp(t)[None, :] / mc[J, None] - 1.0
+        ok = (z > 0) & (z <= ZMAX_POP)
+        jj, kk = np.nonzero(ok)
+        pts = np.concatenate([x[J[jj]], z[jj, kk][:, None]], 1)
+        base = lwt[kk] + t[kk] - np.log(mc[J[jj]]) + np.asarray(log_pz(jnp.asarray(z[jj, kk]), kappa0, lnorm))
+        ll = np.empty(len(pts))
+        for s in range(0, len(pts), chunk):
+            blk = pts[s:s + chunk]; n = len(blk)
+            if n < chunk:
+                blk = np.concatenate([blk, np.tile(P["x_safe"], (chunk - n, 1))])
+            ll[s:s + n] = np.asarray(f(jnp.asarray(blk), Pj))[:n]
+        a = base + ll
+        n_pts += len(pts)
+        fin = np.isfinite(a) & (a > -1e9)
+        if not fin.any():
+            continue
+        jj, kk, a, zz = jj[fin], kk[fin], a[fin], z[jj[fin], kk[fin]]
+        mx = np.full(len(J), -np.inf); np.maximum.at(mx, jj, a)
+        keep = a >= mx[jj] - prune
+        jj, a, zz = jj[keep], a[keep], zz[keep]
+        uj, inv = np.unique(jj, return_inverse=True)
+        PI.append(np.full(len(uj), i, np.int32)); PJ.append(J[uj].astype(np.int32))
+        NP_.append((inv + npairs).astype(np.int32)); BASE.append(a); L1.append(np.log1p(zz))
+        npairs += len(uj)
+    cat = lambda L, dt: np.concatenate(L).astype(dt) if L else np.zeros(0, dt)
+    return dict(pair_i=cat(PI, np.int32), pair_j=cat(PJ, np.int32), node_pair=cat(NP_, np.int32),
+                base=cat(BASE, float), l1pz=cat(L1, float), kappa0=float(kappa0)), \
+        dict(n_pairs=npairs, n_points=n_pts, n_kept=int(sum(len(b) for b in BASE)), seconds=time.time() - t0,
+             nodes=nodes)
+
+
+def _worker_run_sparse(task):
+    events, rows, kappa, nodes, chunk, pad, windows = task
+    return precompute_sparse(_WORKER["tables"], rows, kappa, nodes=nodes, chunk=chunk, events=events,
+                             padding_rows=pad, windows=windows)
+
+
+def precompute_sparse_parallel(npz, tables, rows, kappa0, nodes=32, chunk=8192, workers=8, padding_rows=None,
+                               events=None, windows=None):
+    import multiprocessing as mp
+    rows = np.asarray(rows)
+    order = np.argsort(-(tables.hi - tables.lo))
+    if events is not None:
+        order = np.array([i for i in order if i in set(events)])
+    tasks = [(sorted(order[w::workers].tolist()), rows, kappa0, nodes, chunk, padding_rows, windows)
+             for w in range(workers)]
+    tasks = [t for t in tasks if t[0]]
+    old = os.environ.get("XLA_FLAGS")
+    os.environ["XLA_FLAGS"] = "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
+    t0 = time.time()
+    try:
+        with mp.get_context("spawn").Pool(len(tasks), initializer=_worker_init, initargs=(npz,)) as pool:
+            res = pool.map(_worker_run_sparse, tasks, chunksize=1)
+    finally:
+        os.environ.pop("XLA_FLAGS", None) if old is None else os.environ.__setitem__("XLA_FLAGS", old)
+    out = {k: [] for k in ("pair_i", "pair_j", "node_pair", "base", "l1pz")}
+    off = 0; st = dict(n_pairs=0, n_points=0, n_kept=0)
+    for sp, s in res:
+        for k in ("pair_i", "pair_j", "base", "l1pz"):
+            out[k].append(sp[k])
+        out["node_pair"].append(sp["node_pair"] + off); off += len(sp["pair_i"])
+        for k in st:
+            st[k] += s[k]
+    sp = {k: np.concatenate(v) for k, v in out.items()}; sp["kappa0"] = float(kappa0)
+    st.update(seconds=time.time() - t0, nodes=nodes, workers=len(tasks))
+    st["s_per_point"] = st["seconds"] / max(st["n_points"], 1)
+    return sp, st
+
+
+class SparseCascadeTerms:
+    """log I_ij(kappa) for cascade draws from precompute_sparse output; dense (E, N) on demand."""
+
+    def __init__(self, sp, E, N):
+        self.pi, self.pj = jnp.asarray(sp["pair_i"]), jnp.asarray(sp["pair_j"])
+        self.np_ = jnp.asarray(sp["node_pair"]); self.base = jnp.asarray(sp["base"])
+        self.l1 = jnp.asarray(sp["l1pz"]); self.k0 = sp["kappa0"]; self.P = int(len(sp["pair_i"]))
+        self.E, self.N = E, N
+        self.ln0 = float(log_norm_pz(self.k0))
+
+    def dense(self, kappa):
+        lp = self.base + (kappa - self.k0) * self.l1
+        m = jax.lax.stop_gradient(jax.ops.segment_max(lp, self.np_, num_segments=self.P))
+        s = jax.ops.segment_sum(jnp.exp(lp - m[self.np_]), self.np_, num_segments=self.P)
+        lI = m + jnp.log(s) - (log_norm_pz(kappa) - self.ln0)
+        return jnp.full((self.E, self.N), _MASKED).at[self.pi, self.pj].set(lI)
+
+
 _WORKER = {}
 
 
