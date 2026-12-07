@@ -47,8 +47,28 @@ is a new cascade realisation, so the key spread understates realisation noise.
 
 ## Gate verdict
 
-Key sd at n_seed 8000 passes (2.97). The full recentring step (11.5) fails. Fits
-use two recentring stages so their last step is small, but cascade realisation
-noise of roughly 5 to 10 in lnL remains between proposals. Rankings are
-provisional until that is reduced (pooled realisations or more cascade draws
-near the low-ESS events).
+At the fitted NULL MAP (f_dep 0.4, free kappa), n_seed 8000, keys 11/202/3003
+give -1098.34, -1098.29, -1095.12: key sd 1.8 (pass). The 11.5 shift above came
+from the unconverged smoke point. In the converged fits the final recentring
+step moved lnL by 0.9 (NULL), 0.7 (BC) and 6.5 (NULLG). NULLG fails the
+threshold of 3, so differences under about 5 are not resolved.
+
+## Ranking at 09:30, 2026-12-07 (f_dep 0.4)
+
+lnZ is Laplace with the half-Gaussian edge correction, given where the Hessian
+is positive definite. n_seed 8000 uses 16 spin directions for the 31 events.
+
+| model | lnL (n_seed 3000) | lnL n_seed 8000, key 11 | n_seed 8000, 3 keys: mean (sd) | lnZ | on prior edge |
+|---|---|---|---|---|---|
+| BB | -1057.6 | running | | not finite | dipole_B, m_max_A |
+| BD | -1077.3 | -1075.7 | -1075.3 (1.0) | not finite | dipole_B, m_max_A |
+| REFRC | -1091.0 | -1076.5 | | not finite | m_max_A |
+| BMIX | -1083.2 | -1076.6 | -1075.3 (1.2) | not finite | m_max_A |
+| BC | -1087.9 | -1086.4 | -1086.9 (0.8) | -1114.6 | m_max_A |
+| NULLG | -1103.7 | -1096.5 | | -1128.1 | m_max_A |
+| NULL | -1105.5 | -1098.3 | -1097.2 (1.8) | -1130.2 | m_max_A, sig_B |
+
+m_max_A is on its lower bound (40) in every member. Rates are interior. The
+NULL field spin law has mean magnitude 0.184 and P(cos t > 0) 0.742 (CIT:
+0.236, 0.604). FD Laplace for BB, BD, BMIX and REFRC and f_dep 0.3/0.5 are
+not done. Full table with kappa and derived spins: runs/BS9D/README.md.
