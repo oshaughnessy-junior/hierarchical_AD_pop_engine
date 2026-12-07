@@ -192,8 +192,34 @@ def expand_orientations(rows, K, keep, seed=777, kappa_vmf=50.0):
     return V, grp
 
 
+def expand_natal(rows, K, keep, spin, seed=778, kappa_vmf=50.0, natal_rows=None):
+    """As expand_orientations, and also integrate first-generation spin magnitudes over the natal
+    law truncnorm(0, spin) on [0, 1] (defensive proposal 0.5 natal + 0.5 uniform, weights returned).
+    Exact when the cascade proposal equals the target (w = 1): a record's weight does not depend on
+    its own components' spins, so their observed magnitudes are independent natal draws."""
+    from scipy.stats import truncnorm
+    V, grp = expand_orientations(rows, K, keep, seed=seed, kappa_vmf=kappa_vmf)
+    rng = np.random.default_rng(seed + 1)
+    nat = truncnorm(0.0, 1.0 / spin, loc=0.0, scale=spin)
+    logw = np.zeros(len(V))
+    elig = np.ones(len(V), bool) if natal_rows is None else np.asarray(natal_rows)[grp]
+    for a_cols, g_col in (((2, 3, 4), 10), ((5, 6, 7), 11)):
+        g1 = (V[:, g_col] == 1) & elig
+        n = int(g1.sum())
+        if n == 0:
+            continue
+        pick = rng.random(n) < 0.5
+        a_new = np.where(pick, nat.rvs(size=n, random_state=rng), rng.random(n))
+        a_new = np.clip(a_new, 1e-6, 1.0)
+        logw[g1] += nat.logpdf(a_new) - np.log(0.5 * nat.pdf(a_new) + 0.5)
+        cols = list(a_cols)
+        a_old = np.linalg.norm(V[g1][:, cols], axis=1)
+        V[np.ix_(np.flatnonzero(g1), cols)] *= (a_new / np.maximum(a_old, 1e-300))[:, None]
+    return V, grp, logw
+
+
 def precompute_sparse(tables, rows, kappa0, nodes=32, chunk=16384, events=None, padding_rows=None,
-                      windows=None, prune=40.0, group=None, n_virtual=1):
+                      windows=None, prune=40.0, group=None, n_virtual=1, row_logw=None):
     """As precompute_log_I, but keep the per-node integrand so kappa can vary afterwards:
     returns pair_i, pair_j (pairs with a finite integral), node_pair (index into pairs),
     base (log integrand at kappa0, including log p(z|kappa0)) and l1pz = log(1 + z).
@@ -224,6 +250,8 @@ def precompute_sparse(tables, rows, kappa0, nodes=32, chunk=16384, events=None, 
         jj, kk = np.nonzero(ok)
         pts = np.concatenate([x[J[jj]], z[jj, kk][:, None]], 1)
         base = lwt[kk] + t[kk] - np.log(mc[J[jj]]) + np.asarray(log_pz(jnp.asarray(z[jj, kk]), kappa0, lnorm))
+        if row_logw is not None:
+            base = base + row_logw[J[jj]]
         ll = np.empty(len(pts))
         for s in range(0, len(pts), chunk):
             blk = pts[s:s + chunk]; n = len(blk)
@@ -252,22 +280,25 @@ def precompute_sparse(tables, rows, kappa0, nodes=32, chunk=16384, events=None, 
 
 
 def _worker_run_sparse(task):
+    task = tuple(task)
     if len(task) == 7:                      # callers from before the orientation option
-        task = tuple(task) + (None, 1)
-    events, rows, kappa, nodes, chunk, pad, windows, group, nv = task
+        task = task + (None, 1)
+    if len(task) == 9:
+        task = task + (None,)
+    events, rows, kappa, nodes, chunk, pad, windows, group, nv, rlw = task
     return precompute_sparse(_WORKER["tables"], rows, kappa, nodes=nodes, chunk=chunk, events=events,
-                             padding_rows=pad, windows=windows, group=group, n_virtual=nv)
+                             padding_rows=pad, windows=windows, group=group, n_virtual=nv, row_logw=rlw)
 
 
 def precompute_sparse_parallel(npz, tables, rows, kappa0, nodes=32, chunk=8192, workers=8, padding_rows=None,
-                               events=None, windows=None, group=None, n_virtual=1):
+                               events=None, windows=None, group=None, n_virtual=1, row_logw=None):
     import multiprocessing as mp
     rows = np.asarray(rows)
     order = np.argsort(-(tables.hi - tables.lo))
     if events is not None:
         order = np.array([i for i in order if i in set(events)])
-    tasks = [(sorted(order[w::workers].tolist()), rows, kappa0, nodes, chunk, padding_rows, windows, group, n_virtual)
-             for w in range(workers)]
+    tasks = [(sorted(order[w::workers].tolist()), rows, kappa0, nodes, chunk, padding_rows, windows, group, n_virtual,
+              row_logw) for w in range(workers)]
     tasks = [t for t in tasks if t[0]]
     old = os.environ.get("XLA_FLAGS")
     os.environ["XLA_FLAGS"] = "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"

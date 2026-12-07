@@ -47,7 +47,7 @@ C9_LAM = {"pl": None, "gauss": None}      # superseded by C9_SLOPE (kept for the
 C9_SLOPE = {"pl": None, "gauss": None}
 AMAX = 0.99
 FIELD_MLO, FIELD_MHI = 5.05, 69.3       # = the committed clip range M_MIN*1.01, M_MAX*0.99
-BENIGN = np.array([10.0, 8.0, 0.1, 0.0, 0.1, 0.0, 0.1, 0.1, 0.0, 0.0])
+BENIGN = np.array([10.0, 8.0, 0.1, 0.0, 0.1, 0.0, 0.1, 0.1, 0.0, 0.0, 0.0, 0.0])   # + generations g1, g2
 
 
 # ---- spin laws ------------------------------------------------------------------
@@ -128,10 +128,10 @@ def calibrate_c9_lam(chi_sig, qa, qb, n=400000, seed=0):
     return brentq(f, 1e-3, 50.0)
 
 
-def _rows(m1, m2, s1, s2, d1, d2):
-    out = jnp.concatenate([m1[:, None], m2[:, None], s1, s2,
-                           jnp.broadcast_to(jnp.asarray(d1, s1.dtype), m1.shape)[:, None],
-                           jnp.broadcast_to(jnp.asarray(d2, s1.dtype), m1.shape)[:, None]], 1)
+def _rows(m1, m2, s1, s2, d1, d2, g1=0.0, g2=0.0):
+    """[m1, m2, s1(3), s2(3), d1, d2, g1, g2]; g = generation (0 for the analytic channels)."""
+    col = lambda v: jnp.broadcast_to(jnp.asarray(v, s1.dtype), m1.shape)[:, None]
+    out = jnp.concatenate([m1[:, None], m2[:, None], s1, s2, col(d1), col(d2), col(g1), col(g2)], 1)
     return jnp.where(jnp.isfinite(out), out, jnp.asarray(BENIGN)[None, :])
 
 
@@ -151,7 +151,7 @@ def _cascade_rows(out, codes_from_gen=None):
         d1 = d2 = 0.0
     else:
         d1 = jnp.where(mg[:, 4] <= 1, codes_from_gen, 0.0); d2 = jnp.where(mg[:, 5] <= 1, codes_from_gen, 0.0)
-    return _rows(mg[:, 0], mg[:, 1], s1, s2, d1, d2)
+    return _rows(mg[:, 0], mg[:, 1], s1, s2, d1, d2, mg[:, 4], mg[:, 5])
 
 
 # ---- channel A: power-law natal + vector-path cascade --------------------------

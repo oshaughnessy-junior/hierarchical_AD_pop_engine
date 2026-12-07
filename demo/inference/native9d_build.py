@@ -106,9 +106,14 @@ def build(args, model, pl, M, n_seed, n_b, H, log=print):
     sp, st = NP9.precompute_sparse_parallel(args.native9d_tables, tab, rows0, kappa0, nodes=args.native9d_nodes,
                                             workers=W, padding_rows=pad, events=rest)
     if sel_ev:     # average these events' cascade integrals over K spin-direction draws per draw
-        V, grp = NP9.expand_orientations(rows0, K, ~pad, kappa_vmf=S9.AS_G1_KAPPA)
+        rlw = None
+        if getattr(args, "native9d_rb_natal", False):     # and first-generation magnitudes (exact at prop = theta)
+            V, grp, rlw = NP9.expand_natal(rows0, K, ~pad, float(pl.PL_PROP_REF[2]), kappa_vmf=S9.AS_G1_KAPPA,
+                                           natal_rows=np.arange(N) < nA)
+        else:
+            V, grp = NP9.expand_orientations(rows0, K, ~pad, kappa_vmf=S9.AS_G1_KAPPA)
         sp2, st2 = NP9.precompute_sparse_parallel(args.native9d_tables, tab, V, kappa0, nodes=args.native9d_nodes,
-                                                  workers=W, events=sel_ev, group=grp, n_virtual=K)
+                                                  workers=W, events=sel_ev, group=grp, n_virtual=K, row_logw=rlw)
         off = len(sp["pair_i"])
         sp = {k: (np.concatenate([sp[k], sp2[k] + (off if k == "node_pair" else 0)]) if k != "kappa0" else sp[k])
               for k in sp}

@@ -32,6 +32,7 @@ def load_hml():
 ORIENT = 1
 ORIENT_EVENTS = None
 POOL = 1
+RB = False
 MAPS = {"NULL": "runs/BS4D_scan/NULL_f0.4/result.json", "REFRC": "runs/BS4D_scan/REFRC_f0.5/result.json"}
 
 
@@ -48,7 +49,7 @@ def make_args(n_seed, nodes, f_dep):
     return types.SimpleNamespace(
         likelihood="native9d", kappa=2.7, f_dep=f_dep, native9d_nodes=nodes,
         native9d_tables=os.path.join(WS, "native9d-scratch/tables/native9d_events.npz"), native9d_workers=8,
-        native9d_orient=ORIENT, native9d_orient_events=ORIENT_EVENTS, native9d_pool=POOL,
+        native9d_orient=ORIENT, native9d_orient_events=ORIENT_EVENTS, native9d_pool=POOL, native9d_rb_natal=RB,
         native9d_injections=os.path.join(WS, "native9d-scratch/tables/o1o4b_found_polar.npz"),
         native9d_targeted=os.path.join(WS, "native9d-scratch/tables/targeted_8192.npz"),
         catalog=os.path.join(WS, "inputs/full_o3_o4a_o4b_catalog_NAL_exNSBH_etafix.npz"),
@@ -379,9 +380,10 @@ def main():
     ap.add_argument("--orient", type=int, default=1)
     ap.add_argument("--orient-events", default=None)
     ap.add_argument("--pool", type=int, default=1)
+    ap.add_argument("--rb", action="store_true", help="integrate first-generation magnitudes over the natal law")
     a = ap.parse_args()
-    global ORIENT, ORIENT_EVENTS, POOL
-    ORIENT, ORIENT_EVENTS, POOL = a.orient, a.orient_events, a.pool
+    global ORIENT, ORIENT_EVENTS, POOL, RB
+    ORIENT, ORIENT_EVENTS, POOL, RB = a.orient, a.orient_events, a.pool, a.rb
     H = load_hml()
     out = json.load(open(a.out)) if os.path.exists(a.out) else {}
     if "g0" in a.gates:
