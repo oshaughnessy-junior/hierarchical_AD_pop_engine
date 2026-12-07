@@ -367,35 +367,99 @@ def gvalid(H, out, n_b=20000, nodes=32, n_events=40):
     print(json.dumps({k: v for k, v in res.items() if k != "events"}, indent=1), flush=True)
 
 
-def glap(H, out, fitdir, rel=1e-3):
+def glap(H, out, fitdir, rel=1e-3, workers=2):
     """Laplace evidence from a finite-difference Hessian of jax.grad (for fits whose jvp Hessian is not
-    finite). Central differences with step rel x prior width; writes FITDIR/laplace_fd.json."""
+    finite). Central differences with step rel x prior width, one-sided at a bound. Works in coordinates
+    scaled by the prior widths. Writes FITDIR/laplace_fd.json. If -H is not positive definite, no lnZ is
+    given; the smallest eigenvalues and their directions are recorded instead."""
     r = json.load(open(os.path.join(fitdir, "result.json")))
     H.SPIN9D = True
-    args = make_args(r["n_seed"], 32, r["f_dep"]); args.native9d_workers = 2     # 24 GB cap
+    args = make_args(r["n_seed"], 32, r["f_dep"]); args.native9d_workers = workers     # 24 GB cap
     if "kappa" in r["names"]:
         H.FREE_KAPPA = tuple(r["bounds"]["kappa"]); H.KAPPA_INIT = 2.7
     H.LOG_R_RANGE = (-10.0, 16.0)          # as the BS9D fits
     B = H.build(args, r["model"], r["key"], r["n_seed"], r["n_b"], r["final_proposal"])
     names = B["names"]; assert names == r["names"], (names, r["names"])
     th = np.array([r["theta_map"][k] for k in names])
-    g = jax.jit(jax.grad(lambda t: B["parts"](t)[0]))
-    w = np.array([r["bounds"][k][1] - r["bounds"][k][0] for k in names])
-    d = len(names); Hm = np.zeros((d, d))
-    for j in range(d):
-        e = np.zeros(d); e[j] = rel * w[j]
-        Hm[:, j] = (np.asarray(g(jnp.asarray(th + e))) - np.asarray(g(jnp.asarray(th - e)))) / (2 * e[j])
-    Hm = 0.5 * (Hm + Hm.T)
-    ev = np.linalg.eigvalsh(-Hm)
-    L = float(jax.jit(lambda t: B["parts"](t)[0])(jnp.asarray(th)))
-    lnZ = L + 0.5 * d * math.log(2 * math.pi) - 0.5 * float(np.sum(np.log(np.abs(ev)))) - float(np.sum(np.log(w)))
     lo = np.array([r["bounds"][k][0] for k in names]); hi = np.array([r["bounds"][k][1] for k in names])
+    w = hi - lo
+    f = jax.jit(lambda t: B["parts"](t)[0])
+    g = jax.jit(jax.grad(lambda t: B["parts"](t)[0]))
+    L = float(f(jnp.asarray(th)))
+    g0 = np.asarray(g(jnp.asarray(th)))
+    d = len(names); Hm = np.zeros((d, d)); kind = []
+    for j in range(d):
+        h = rel * w[j]; e = np.zeros(d); e[j] = h
+        if th[j] + h > hi[j]:
+            Hm[:, j] = (g0 - np.asarray(g(jnp.asarray(th - e)))) / h; kind.append("backward")
+        elif th[j] - h < lo[j]:
+            Hm[:, j] = (np.asarray(g(jnp.asarray(th + e))) - g0) / h; kind.append("forward")
+        else:
+            Hm[:, j] = (np.asarray(g(jnp.asarray(th + e))) - np.asarray(g(jnp.asarray(th - e)))) / (2 * h); kind.append("central")
+    finite = bool(np.all(np.isfinite(Hm)) and np.all(np.isfinite(g0)) and np.isfinite(L))
     rail = [k for i, k in enumerate(names) if min(th[i] - lo[i], hi[i] - th[i]) < 0.01 * w[i]]
-    res = dict(lnL=L, lnZ_laplace=lnZ, lnZ_laplace_bdy=lnZ - math.log(2) * len(rail), railing=rail,
-               negH_eigs=ev.tolist(), negH_pd=bool(np.all(ev > 0)), step_rel=rel, names=names)
+    res = dict(lnL=L, names=names, railing=rail, step_rel=rel, steps=kind, finite=finite,
+               grad_scaled=dict(zip(names, (g0 * w).tolist())), lnZ_laplace=None, lnZ_laplace_bdy=None)
+    if finite:
+        Hm = 0.5 * (Hm + Hm.T)
+        As = -Hm * np.outer(w, w)              # -H in prior-width units
+        ev, V = np.linalg.eigh(As)
+        pd = bool(np.all(ev > 0))
+        res.update(negH_pd=pd, negH_eigs_scaled=ev.tolist())
+        low = []
+        for k in range(min(3, d)):
+            v = V[:, k]; o = np.argsort(-np.abs(v))
+            low.append(dict(eig=float(ev[k]), direction={names[i]: round(float(v[i]), 3) for i in o if abs(v[i]) > 0.2}))
+        res["smallest"] = low
+        res["negH_scaled"] = As.tolist()
+        # Newton step with the railed parameters held at their bounds: how far the MAP is from stationary
+        fr = np.array([k not in rail for k in names])
+        gs = g0 * w
+        Aff = As[np.ix_(fr, fr)]
+        if np.all(np.linalg.eigvalsh(Aff) > 0):
+            st = np.linalg.solve(Aff, gs[fr])
+            res["grad_term_interior"] = 0.5 * float(gs[fr] @ st)
+            res["newton_step_interior"] = {n: float(v) for n, v in zip(np.array(names)[fr], st * w[fr])}
+        if pd:
+            # prior uniform on the box: lnZ = L + d/2 ln 2pi - 1/2 ln det(As)  (widths cancel)
+            lnZ = L + 0.5 * d * math.log(2 * math.pi) - 0.5 * float(np.sum(np.log(ev)))
+            gs = g0 * w
+            step = np.linalg.solve(As, gs)
+            res.update(lnZ_laplace=lnZ, lnZ_laplace_bdy=lnZ - math.log(2) * len(rail),
+                       grad_term=0.5 * float(gs @ step),
+                       newton_step=dict(zip(names, (step * w).tolist())))
+    else:
+        res["negH_pd"] = False
+        res["nonfinite_columns"] = [names[j] for j in range(d) if not np.all(np.isfinite(Hm[:, j]))]
     json.dump(res, open(os.path.join(fitdir, "laplace_fd.json"), "w"), indent=1)
     out["laplace_fd_" + os.path.basename(fitdir)] = res
     print(json.dumps(res, indent=1), flush=True)
+
+
+def grc(H, out, fitdir, fitlog, stages=(2, 1), workers=2):
+    """Recentring check at a fit MAP: lnL at theta_map (same n_seed and key as the fit) on the proposals of
+    earlier stages, read from the fit log, against the fit value on the final proposal."""
+    import ast
+    r = json.load(open(os.path.join(fitdir, "result.json")))
+    props = {}
+    for line in open(fitlog, errors="replace"):
+        if line.startswith("stage ") and ": proposal {" in line:
+            st = int(line.split()[1].rstrip(":"))
+            props[st] = ast.literal_eval(line[line.index("{"):line.index("}") + 1])
+    H.SPIN9D = True
+    if "kappa" in r["names"]:
+        H.FREE_KAPPA = tuple(r["bounds"]["kappa"]); H.KAPPA_INIT = 2.7
+    H.LOG_R_RANGE = (-10.0, 16.0)
+    res = dict(lnL_final=r["lnL"], final_proposal=r["final_proposal"], evals={})
+    for st in stages:
+        args = make_args(r["n_seed"], 32, r["f_dep"]); args.native9d_workers = workers
+        B = H.build(args, r["model"], r["key"], r["n_seed"], r["n_b"], props[st])
+        theta = jnp.asarray([r["theta_map"][k] for k in B["names"]])
+        L, (mu, muA) = jax.jit(B["parts"])(theta)
+        res["evals"]["stage%d" % st] = dict(proposal=props[st], lnL=float(L), mu=float(mu), shift=float(L) - r["lnL"])
+        print("stage %d proposal: lnL %.3f (shift %+.3f) mu %.2f" % (st, float(L), float(L) - r["lnL"], float(mu)), flush=True)
+        json.dump(res, open(os.path.join(fitdir, "recentre_check.json"), "w"), indent=1)
+    out["recentre_" + os.path.basename(fitdir)] = res
 
 
 def main():
@@ -416,6 +480,9 @@ def main():
     ap.add_argument("--rb", action="store_true", help="integrate first-generation magnitudes over the natal law")
     ap.add_argument("--jitter", type=float, default=0.0)
     ap.add_argument("--fitdir", default=None)
+    ap.add_argument("--fitlog", default=None)
+    ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--stages", type=int, nargs="+", default=[2, 1])
     a = ap.parse_args()
     global ORIENT, ORIENT_EVENTS, POOL, RB, JITTER
     ORIENT, ORIENT_EVENTS, POOL, RB, JITTER = a.orient, a.orient_events, a.pool, a.rb, a.jitter
@@ -442,7 +509,9 @@ def main():
     if "gv" in a.gates:
         gvalid(H, out)
     if "glap" in a.gates:
-        glap(H, out, a.fitdir)
+        glap(H, out, a.fitdir, workers=a.workers)
+    if "grc" in a.gates:
+        grc(H, out, a.fitdir, a.fitlog, stages=tuple(a.stages), workers=a.workers)
     if "gt" in a.gates:
         gtime(H, out, a.n_seed)
     json.dump(out, open(a.out, "w"), indent=1)

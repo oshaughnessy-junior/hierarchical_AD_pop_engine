@@ -53,22 +53,24 @@ from the unconverged smoke point. In the converged fits the final recentring
 step moved lnL by 0.9 (NULL), 0.7 (BC) and 6.5 (NULLG). NULLG fails the
 threshold of 3, so differences under about 5 are not resolved.
 
-## Ranking at 09:30, 2026-12-07 (f_dep 0.4)
+## Final ranking, 2026-12-07 15:00 (f_dep 0.4)
 
-lnZ is Laplace with the half-Gaussian edge correction, given where the Hessian
-is positive definite. n_seed 8000 uses 16 spin directions for the 31 events.
+n_seed 8000: 16 spin directions for the 31 events, keys 11/202/3003. lnZ is
+edge-corrected (ln 2 per parameter on a bound), shifted to the n_seed 8000
+mean. Recentring: L-BFGS point recentred minus previous proposal; for BB also
+the MAP on the stage-2 and stage-1 proposals.
 
-| model | lnL (n_seed 3000) | lnL n_seed 8000, key 11 | n_seed 8000, 3 keys: mean (sd) | lnZ | on prior edge |
-|---|---|---|---|---|---|
-| BB | -1057.6 | running | | not finite | dipole_B, m_max_A |
-| BD | -1077.3 | -1075.7 | -1075.3 (1.0) | not finite | dipole_B, m_max_A |
-| REFRC | -1091.0 | -1076.5 | | not finite | m_max_A |
-| BMIX | -1083.2 | -1076.6 | -1075.3 (1.2) | not finite | m_max_A |
-| BC | -1087.9 | -1086.4 | -1086.9 (0.8) | -1114.6 | m_max_A |
-| NULLG | -1103.7 | -1096.5 | | -1128.1 | m_max_A |
-| NULL | -1105.5 | -1098.3 | -1097.2 (1.8) | -1130.2 | m_max_A, sig_B |
+| model | n_seed 8000 mean (sd) | lnZ raw | lnZ edge-corr. | lnZ edge-corr., n_seed 8000 level | Hessian | recentring shift | on prior edge |
+|---|---|---|---|---|---|---|---|
+| BB | -1054.5 (5.5) | -1081.3 | -1082.7 | -1079.6 | FD, PD | -1.4; -3.4, -6.4 | dipole_B, m_max_A |
+| REFRC | -1075.1 (2.7) | -1119.5 | -1120.2 | -1104.3 | FD, PD | +3.7 | m_max_A |
+| BD | -1075.3 (1.0) | | | | FD, not PD | -1.2 | dipole_B, m_max_A |
+| BMIX | -1075.3 (1.2) | -1111.7 | -1112.4 | -1104.5 | FD, PD | -12.7 | m_max_A |
+| BC | -1086.9 (0.8) | -1113.9 | -1114.6 | -1113.6 | jvp, PD | +0.7 | m_max_A |
+| NULLG | -1092.7 (3.3) | -1127.4 | -1128.1 | -1117.2 | jvp, PD | +6.5 | m_max_A |
+| NULL | -1097.2 (1.8) | -1128.8 | -1130.2 | -1121.9 | jvp, PD | -0.9 | m_max_A, sig_B |
 
-m_max_A is on its lower bound (40) in every member. Rates are interior. The
-NULL field spin law has mean magnitude 0.184 and P(cos t > 0) 0.742 (CIT:
-0.236, 0.604). FD Laplace for BB, BD, BMIX and REFRC and f_dep 0.3/0.5 are
-not done. Full table with kappa and derived spins: runs/BS9D/README.md.
+BD's FD Hessian has eigenvalue -38 (prior-width units) along sig_B -0.66,
+mu_C -0.61, sig_C +0.37, so its point is a saddle and no lnZ is given. Newton
+gains with the railed parameters fixed are 0.1 to 0.7. f_dep 0.3 and 0.5 were
+not run. Full table with kappa and derived spins: runs/BS9D/README.md.
