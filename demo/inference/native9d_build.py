@@ -81,7 +81,7 @@ def build(args, model, pl, M, n_seed, n_b, H, log=print):
         pl.B9_REF = {k: float(ref[k]) for k in ("mu_B", "sig_B", "slope_B", "dipole_B")}
     for kind in ("pl", "gauss"):
         S9.C9_SLOPE[kind] = C9_SLOPE[kind]
-    comb, nA = S9.make_combined_9d(pl, n_seed, n_b)
+    comb, nA = S9.make_combined_9d(pl, n_seed, n_b, pool=int(getattr(args, "native9d_pool", 1)))
     lay = comb.layout
     rows0, lw0 = comb(**ref)
     N = int(rows0.shape[0])

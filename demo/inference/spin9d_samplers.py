@@ -155,12 +155,21 @@ def _cascade_rows(out, codes_from_gen=None):
 
 
 # ---- channel A: power-law natal + vector-path cascade --------------------------
-def make_sampler_A_9d(pl, n_seed):
+def make_sampler_A_9d(pl, n_seed, pool_index=0):
+    """pool_index > 0 gives an independent realisation: natal proposal draws and cascade key
+    are folded with the index (pooled estimators, make_combined_9d(pool=P))."""
     M = pl.M
-    if pl.PL_PROP_REF is None:
-        m_prop, chi_prop, log_q = M.make_proposal(n_seed)
-    else:
-        m_prop, chi_prop, log_q = pl._pl_ref_proposal(n_seed)
+    skey = M.SAMPLER_KEY if pool_index == 0 else jax.random.fold_in(M.SAMPLER_KEY, 104729 + pool_index)
+    old_pk = pl.PL_PROP_KEY
+    if pool_index:
+        pl.PL_PROP_KEY = jax.random.fold_in(old_pk, 104729 + pool_index)
+    try:
+        if pl.PL_PROP_REF is None:
+            m_prop, chi_prop, log_q = M.make_proposal(n_seed)
+        else:
+            m_prop, chi_prop, log_q = pl._pl_ref_proposal(n_seed)
+    finally:
+        pl.PL_PROP_KEY = old_pk
 
     def _cfg(weight_array, kernel_a=M.KERNEL_A, kernel_b=M.KERNEL_B, v_esc=M.V_ESC):
         return M.MCConfig(
@@ -176,8 +185,7 @@ def make_sampler_A_9d(pl, n_seed):
 
     def sampler_A(alpha, m_max, spin_scale, kernel_a, kernel_b, log_rate, v_esc):
         log_p_target = pl._log_p_mass_pl_cutoff(m_prop, alpha, m_max) + M.log_p_spin(chi_prop, spin_scale)
-        out = M.particle_mc_jax_soft(_cfg(jnp.exp(log_p_target - log_p_cfg), kernel_a, kernel_b, v_esc),
-                                     M.SAMPLER_KEY)
+        out = M.particle_mc_jax_soft(_cfg(jnp.exp(log_p_target - log_p_cfg), kernel_a, kernel_b, v_esc), skey)
         rows = _cascade_rows(out)
         log_w = jnp.log(jnp.maximum(out["w_mergers"] * out["step_active"], 1e-300))
         return rows, log_w - logsumexp(log_w) + log_rate
@@ -323,14 +331,22 @@ def make_channelC_9d(pl, n_c):
 
 
 # ---- combined -------------------------------------------------------------------
-def make_combined_9d(pl, n_seed_A, n_b):
+def make_combined_9d(pl, n_seed_A, n_b, pool=1):
     """Same keyword interface as two_channel_pl_demo.make_combined_pl, with the field
     spin hyperparameters (lam_B, beta_B) in place of (mu_chiB, sig_chiB)."""
     M = pl.M
     ref = pl.B9_REF
     if ref is None:
         raise ValueError("SPIN9D needs B9_REF (field-B proposal reference)")
-    samp_A = make_sampler_A_9d(pl, n_seed_A)
+    samp_As = [make_sampler_A_9d(pl, n_seed_A, p) for p in range(int(pool))]
+
+    def samp_A(*a):
+        """pooled channel A: P independent realisations, each weighted 1/P"""
+        outs = [f(*a) for f in samp_As]
+        if len(outs) == 1:
+            return outs[0]
+        return (jnp.concatenate([o[0] for o in outs], 0),
+                jnp.concatenate([o[1] for o in outs], 0) - math.log(len(outs)))
     samp_B = make_channelB_mix_9d(pl, n_b, ref) if pl.CHANNEL_B_MIX else make_channelB_9d(pl, n_b, ref)
     samp_C = None
     if pl.CHANNEL_C in ("pl", "gauss"):
