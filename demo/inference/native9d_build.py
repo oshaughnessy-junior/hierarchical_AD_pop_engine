@@ -59,7 +59,8 @@ def dry(args, model, H):
 
 
 def combos_for(pl):
-    c = [(NP9.DIR_ISO, NP9.DIR_ISO), (NP9.DIR_FIELD, NP9.DIR_FIELD)]
+    """direction-law groups of the cascade draws (the analytic channels use exact densities)."""
+    c = [(NP9.DIR_ISO, NP9.DIR_ISO)]
     if pl.CHANNEL_C == "alignedseed":
         c += [(NP9.DIR_VMF, NP9.DIR_VMF), (NP9.DIR_VMF, NP9.DIR_ISO), (NP9.DIR_ISO, NP9.DIR_VMF)]
     return c
@@ -96,8 +97,24 @@ def build(args, model, pl, M, n_seed, n_b, H, log=print):
     pad = np.all(rows0 == S9.BENIGN[None, :], axis=1) | ~casc
     log(f"NATIVE9D build: {N} draws ({casc.sum()} cascade, {(casc & ~pad).sum()} live), {n_obs} events, "
         f"nodes {args.native9d_nodes}, kappa0 {kappa0}, B9_REF {pl.B9_REF}")
+    K = int(getattr(args, "native9d_orient", 1))
+    W = int(getattr(args, "native9d_workers", 8))
+    ofile = getattr(args, "native9d_orient_events", None)
+    sel_ev = [] if K <= 1 else (list(range(n_obs)) if not ofile else
+                               [tab.names.index(l.strip()) for l in open(ofile) if l.strip() in tab.names])
+    rest = [i for i in range(n_obs) if i not in set(sel_ev)]
     sp, st = NP9.precompute_sparse_parallel(args.native9d_tables, tab, rows0, kappa0, nodes=args.native9d_nodes,
-                                            workers=int(getattr(args, "native9d_workers", 8)), padding_rows=pad)
+                                            workers=W, padding_rows=pad, events=rest)
+    if sel_ev:     # average these events' cascade integrals over K spin-direction draws per draw
+        V, grp = NP9.expand_orientations(rows0, K, ~pad, kappa_vmf=S9.AS_G1_KAPPA)
+        sp2, st2 = NP9.precompute_sparse_parallel(args.native9d_tables, tab, V, kappa0, nodes=args.native9d_nodes,
+                                                  workers=W, events=sel_ev, group=grp, n_virtual=K)
+        off = len(sp["pair_i"])
+        sp = {k: (np.concatenate([sp[k], sp2[k] + (off if k == "node_pair" else 0)]) if k != "kappa0" else sp[k])
+              for k in sp}
+        for k in ("n_pairs", "n_points", "n_kept", "seconds"):
+            st[k] += st2[k]
+    st.update(orientations=K, orient_events=len(sel_ev))
     log(f"NATIVE9D precompute: {st['n_pairs']} pairs, {st['n_points']} points ({st['n_kept']} kept), "
         f"{st['seconds']:.0f}s")
     SC = NP9.SparseCascadeTerms(sp, n_obs, N)
@@ -125,14 +142,24 @@ def build(args, model, pl, M, n_seed, n_b, H, log=print):
             lcc, essC = None, None
         return lc, essc, lb, essb, lcc, essC
 
+    cascj = jnp.asarray(casc)
+
+    def sel_terms(th, kap, rows, lw):
+        """per-injection log weights: cascade draws by CIC, field and channel C exactly."""
+        lv = sel.log_v(rows, jnp.where(cascj, lw, -jnp.inf), kap)
+        lvA = sel.log_v(rows, jnp.where(jnp.arange(N) < nA, lw, -jnp.inf), kap)
+        lv = jnp.logaddexp(lv, sel.log_v_field(pl, S9, th, kap, mix=mix))
+        if analytic_c:
+            lv = jnp.logaddexp(lv, sel.log_v_c(pl, S9, th, kap))
+        return lv, lvA
+
     def parts(theta):
         th, kap = unpack(theta)
         rows, lw = comb(**th)
         lc, _, lb, _, lcc, _ = channel_terms(th, kap, rows, lw)
         lse = jnp.logaddexp(lc, lb) if lcc is None else jnp.logaddexp(jnp.logaddexp(lc, lb), lcc)
-        d = th.get("dipole_B", 0.0)
-        mu = jnp.exp(sel.log_mu(rows, lw, kap, d))
-        muA = jnp.exp(sel.log_mu(rows, jnp.where(jnp.arange(N) < nA, lw, -jnp.inf), kap, d))
+        lv, lvA = sel_terms(th, kap, rows, lw)
+        mu = jnp.exp(sel.log_mu_from(lv)); muA = jnp.exp(sel.log_mu_from(lvA))
         return jnp.sum(lse) + n_obs * math.log(T) - mu, (mu, muA)
 
     def prof(theta):
@@ -141,7 +168,7 @@ def build(args, model, pl, M, n_seed, n_b, H, log=print):
 
     def sel_diag(theta):
         th, kap = unpack(theta); rows, lw = comb(**th)
-        out = sel.diagnostics(rows, lw, kap, n_obs, th.get("dipole_B", 0.0))
+        out = sel.diagnostics_from(sel_terms(th, kap, rows, lw)[0], n_obs)
         out.update(neff_flag=bool(out["neff"] < 4 * n_obs), T_obs_years=T)
         return out
 

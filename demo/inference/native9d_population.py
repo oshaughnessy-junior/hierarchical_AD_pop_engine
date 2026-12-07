@@ -173,8 +173,27 @@ def precompute_log_I(tables, rows, kappa, nodes=16, chunk=16384, events=None, lo
                       s_per_point=(time.time() - t0) / max(n_pts, 1))
 
 
+def expand_orientations(rows, K, keep, seed=777, kappa_vmf=50.0):
+    """K copies of each row in `keep` with fresh spin directions from the row's direction law
+    (code 0 isotropic, 2 vMF about L; magnitudes and masses kept). Returns (virtual rows, group)
+    where group maps each virtual row to its original row. The observed spin directions of a
+    cascade merger are independent of its weight, so averaging I_ij over them is exact."""
+    idx = np.flatnonzero(keep)
+    rng = np.random.default_rng(seed)
+    V = np.repeat(rows[idx], K, axis=0); grp = np.repeat(idx, K)
+    for k, (a_cols, code_col) in enumerate((((2, 3, 4), 8), ((5, 6, 7), 9))):
+        a = np.linalg.norm(V[:, list(a_cols)], axis=1)
+        u = rng.random(len(V)); code = V[:, code_col]
+        c_iso = 2 * u - 1
+        c_vmf = 1 + np.log(u + (1 - u) * np.exp(-2 * kappa_vmf)) / kappa_vmf
+        c = np.where(code == 2, c_vmf, c_iso)
+        phi = 2 * np.pi * rng.random(len(V)); st = np.sqrt(np.clip(1 - c * c, 0, 1))
+        V[:, a_cols[0]] = a * st * np.cos(phi); V[:, a_cols[1]] = a * st * np.sin(phi); V[:, a_cols[2]] = a * c
+    return V, grp
+
+
 def precompute_sparse(tables, rows, kappa0, nodes=32, chunk=16384, events=None, padding_rows=None,
-                      windows=None, prune=40.0):
+                      windows=None, prune=40.0, group=None, n_virtual=1):
     """As precompute_log_I, but keep the per-node integrand so kappa can vary afterwards:
     returns pair_i, pair_j (pairs with a finite integral), node_pair (index into pairs),
     base (log integrand at kappa0, including log p(z|kappa0)) and l1pz = log(1 + z).
@@ -220,9 +239,10 @@ def precompute_sparse(tables, rows, kappa0, nodes=32, chunk=16384, events=None, 
         mx = np.full(len(J), -np.inf); np.maximum.at(mx, jj, a)
         keep = a >= mx[jj] - prune
         jj, a, zz = jj[keep], a[keep], zz[keep]
-        uj, inv = np.unique(jj, return_inverse=True)
-        PI.append(np.full(len(uj), i, np.int32)); PJ.append(J[uj].astype(np.int32))
-        NP_.append((inv + npairs).astype(np.int32)); BASE.append(a); L1.append(np.log1p(zz))
+        orig = J[jj] if group is None else group[J[jj]]
+        uj, inv = np.unique(orig, return_inverse=True)
+        PI.append(np.full(len(uj), i, np.int32)); PJ.append(uj.astype(np.int32))
+        NP_.append((inv + npairs).astype(np.int32)); BASE.append(a - math.log(n_virtual)); L1.append(np.log1p(zz))
         npairs += len(uj)
     cat = lambda L, dt: np.concatenate(L).astype(dt) if L else np.zeros(0, dt)
     return dict(pair_i=cat(PI, np.int32), pair_j=cat(PJ, np.int32), node_pair=cat(NP_, np.int32),
@@ -232,19 +252,21 @@ def precompute_sparse(tables, rows, kappa0, nodes=32, chunk=16384, events=None, 
 
 
 def _worker_run_sparse(task):
-    events, rows, kappa, nodes, chunk, pad, windows = task
+    if len(task) == 7:                      # callers from before the orientation option
+        task = tuple(task) + (None, 1)
+    events, rows, kappa, nodes, chunk, pad, windows, group, nv = task
     return precompute_sparse(_WORKER["tables"], rows, kappa, nodes=nodes, chunk=chunk, events=events,
-                             padding_rows=pad, windows=windows)
+                             padding_rows=pad, windows=windows, group=group, n_virtual=nv)
 
 
 def precompute_sparse_parallel(npz, tables, rows, kappa0, nodes=32, chunk=8192, workers=8, padding_rows=None,
-                               events=None, windows=None):
+                               events=None, windows=None, group=None, n_virtual=1):
     import multiprocessing as mp
     rows = np.asarray(rows)
     order = np.argsort(-(tables.hi - tables.lo))
     if events is not None:
         order = np.array([i for i in order if i in set(events)])
-    tasks = [(sorted(order[w::workers].tolist()), rows, kappa0, nodes, chunk, padding_rows, windows)
+    tasks = [(sorted(order[w::workers].tolist()), rows, kappa0, nodes, chunk, padding_rows, windows, group, n_virtual)
              for w in range(workers)]
     tasks = [t for t in tasks if t[0]]
     old = os.environ.get("XLA_FLAGS")
@@ -390,6 +412,8 @@ class InjectionSelection9D:
         a1 = np.where(swap, d["a2"], d["a1"]); a2 = np.where(swap, d["a1"], d["a2"])
         t1 = np.where(swap, d["t2"], d["t1"]); t2 = np.where(swap, d["t1"], d["t2"])
         self.c1, self.c2 = jnp.asarray(np.cos(t1)), jnp.asarray(np.cos(t2))
+        self.m1, self.m2 = jnp.asarray(big), jnp.asarray(small)
+        self.a1, self.a2 = jnp.asarray(a1), jnp.asarray(a2)
         self.z = jnp.asarray(d["z"]); self.n_inj = len(m1)
         self.base = jnp.asarray(np.log(d["weights"]) - d["lnpdraw"] - np.log(big) - np.log(small)
                                 + np.log(np.sin(t1)) + np.log(np.sin(t2)) - 2 * math.log(2 * math.pi))
@@ -452,6 +476,52 @@ class InjectionSelection9D:
             terms.append(jnp.log(jnp.maximum(rho, 1e-300)) + self._log_dir(c1, self.c1, beta)
                          + self._log_dir(c2, self.c2, beta))
         return logsumexp(jnp.stack(terms), 0) + log_pz(self.z, kappa) + self.base
+
+    # ---- analytic channels: exact population density at the injections (no draw noise) ----
+    def _spin_terms(self, S9, slope, log_pc1, log_pc2):
+        return (S9.log_p_mag_slope(self.a1, slope) + S9.log_p_mag_slope(self.a2, slope) + log_pc1 + log_pc2)
+
+    def log_v_field(self, pl, S9, th, kappa, mix=False):
+        """per-injection log weight of field B (or Bmix) at rate exp(log_R_B); base holds
+        -log m1 - log m2 for the CIC path, so log m1 + log m2 is added back."""
+        if mix:
+            from native9d_targeted import TargetedTerms
+            lpm = TargetedTerms._log_p_mix(pl, th, self.m1) + TargetedTerms._log_p_mix(pl, th, self.m2)
+        else:
+            lpm = (pl._tn_logpdf_trunc(self.m1, th["mu_B"], th["sig_B"], S9.FIELD_MLO, S9.FIELD_MHI)
+                   + pl._tn_logpdf_trunc(self.m2, th["mu_B"], th["sig_B"], S9.FIELD_MLO, S9.FIELD_MHI))
+        d = th["dipole_B"]
+        sp = self._spin_terms(S9, th["slope_B"], jnp.log1p(d * self.c1) - math.log(2.0),
+                              jnp.log1p(d * self.c2) - math.log(2.0))
+        out = (th["log_R_B"] + math.log(2.0) + lpm + sp + jnp.log(self.m1) + jnp.log(self.m2)
+               + log_pz(self.z, kappa) + self.base)
+        return jnp.where(jnp.isfinite(out), out, -1e30)
+
+    def log_v_c(self, pl, S9, th, kappa):
+        """per-injection log weight of the analytic channel C (pl or gauss) at rate exp(log_R_C)."""
+        from jax.scipy.stats import beta as _jbeta
+        m1, m2 = self.m1, self.m2
+        if pl.CHANNEL_C == "pl":
+            a1 = 1.0 - pl.C_ALPHA
+            lp1 = (math.log(abs(a1)) - pl.C_ALPHA * jnp.log(m1) - math.log(abs(pl.C_MHI ** a1 - pl.C_MLO ** a1)))
+            lp1 = jnp.where((m1 >= pl.C_MLO) & (m1 <= pl.C_MHI), lp1, -jnp.inf)
+        else:
+            lo, hi = S9.c_mass_bounds(pl)
+            lp1 = pl._tn_logpdf_trunc(m1, th["mu_C"], th["sig_C"], lo, hi)
+        lpm = lp1 + _jbeta.logpdf(m2 / m1, pl.C_QA, pl.C_QB) - jnp.log(m1)
+        sp = self._spin_terms(S9, S9.C9_SLOPE[pl.CHANNEL_C], -math.log(2.0), -math.log(2.0))
+        out = th["log_R_C"] + lpm + sp + jnp.log(m1) + jnp.log(m2) + log_pz(self.z, kappa) + self.base
+        return jnp.where(jnp.isfinite(out), out, -1e30)
+
+    def log_mu_from(self, lv):
+        return math.log(self.T_obs_years / self.NG) + logsumexp(lv)
+
+    def diagnostics_from(self, lv, n_obs):
+        c = self.T_obs_years / self.NG
+        s1 = jnp.exp(logsumexp(lv)); s2 = jnp.exp(logsumexp(2 * lv))
+        mu = c * s1; var = c * c * s2 - mu * mu / self.NG
+        return dict(mu=float(mu), neff=float(s1 * s1 / s2), sd_mu=float(jnp.sqrt(jnp.maximum(var, 0.0))),
+                    mc_var_lnL=float(n_obs ** 2 * var / mu ** 2), n_found=self.n_inj)
 
     def log_mu(self, rows, log_w, kappa, beta=0.0):
         return math.log(self.T_obs_years / self.NG) + logsumexp(self.log_v(rows, log_w, kappa, beta))

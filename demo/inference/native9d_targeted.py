@@ -121,6 +121,9 @@ class TargetedTerms:
 
     def _reduce(self, la):
         a = jnp.where(self.valid, la + self.base, -jnp.inf)
+        # an event with no contributing draw would give logsumexp(-inf...) a NaN gradient:
+        # use a finite floor instead (its weight in any sum is exp(-1e30) = 0)
+        a = jnp.where(jnp.isfinite(a), a, -1e30)
         lse = logsumexp(a, 1)
         return lse - self.lnM, jnp.exp(2 * lse - logsumexp(2 * a, 1))
 
@@ -145,7 +148,8 @@ class TargetedTerms:
         log_pl = -alpha * jnp.log(m) - jnp.log(jnp.sum(grid ** (-alpha)) * dg)
         log_pl = jnp.where((m >= lo) & (m <= hi), log_pl, -jnp.inf)
         log_pk = pl._tn_logpdf_trunc(m, th["mu_B"], th["sig_B"], lo, hi)
-        return jnp.logaddexp(jnp.log1p(-f) + log_pl, jnp.log(f) + log_pk)
+        fl = lambda v: jnp.where(jnp.isfinite(v), v, -1e30)     # keeps d/d f_peakB finite outside [lo, hi]
+        return jnp.logaddexp(fl(jnp.log1p(-f) + log_pl), fl(jnp.log(f) + log_pk))
 
     def channel_c(self, pl, S9, th, kappa):
         """(log I_i / R_C, ESS_i) for the analytic channel C (pl or gauss)."""
