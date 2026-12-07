@@ -101,3 +101,30 @@ happens once per proposal recentre.
 |---|---|---|---|
 | 4a090c0 | -4139.713057037 | 578.404281 | identical |
 | phase 2 | -4139.713057037 | 578.404281 | identical |
+
+## Smoke MAP, NULL
+
+`hier_map_laplace.py --mode fit --likelihood native9d --model NULL --n-seed 3000
+--f-dep 0.4 --native9d-nodes 32`, shortened plan: Adam 30 + 20 steps, one
+recentre, 15 L-BFGS-B iterations, one held-out key. It started from the
+committed NULL init, mapped to (lam_B, beta_B) = (0.208, 1.0). Wall time was
+about 0.6 h over two runs, because the first stopped in the Laplace step.
+
+| Quantity | Value |
+|---|---|
+| lnL at MAP | -1189.05 |
+| lnL, held-out key 202 | -1193.53 |
+| mu | 251.5 for 259 events |
+| detected field fraction | 0.238 |
+| lam_B, beta_B | 0.107, 1.00 |
+| spin_chi, mu_B, sig_B | 0.082, 9.02, 1.85 |
+| parameters on a prior edge | beta_B (1), log_R_B (upper), m_max_A (40) |
+| Laplace | not finite: the Hessian diverges at beta_B = 1 |
+
+The run goes end to end. Three findings for a production fit:
+
+- beta_B sits at 1, the most aligned law the linear cos-tilt density allows.
+- log_R_B sits at logr0 + 8. Widen `--log-r-range`.
+- lnL moved by 25 to 85 when the proposal was recentred: -1124, -1209, -1215
+  and -1189 on successive proposals. That is realisation noise at n_seed 3000.
+  The events with draw ESS < 10 drive it.
