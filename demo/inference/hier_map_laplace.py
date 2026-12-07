@@ -778,6 +778,7 @@ def main():
     p.add_argument("--native9d-orient-events", default=None, help="file of events that use --native9d-orient (default all)")
     p.add_argument("--native9d-pool", type=int, default=1, help="independent cascade realisations pooled per evaluation")
     p.add_argument("--native9d-rb-natal", action="store_true", help="with --native9d-orient: also integrate first-generation magnitudes over the natal law (exact at proposal = theta)")
+    p.add_argument("--native9d-jitter", type=float, default=0.0, help="with --native9d-orient: ln-mass kernel width for the listed events")
     p.add_argument("--native9d-workers", type=int, default=8, help="processes for the per-build z integrals")
     p.add_argument("--kappa", type=float, default=2.7, help="native4d: fixed redshift-evolution index "
                    "(with --free-kappa: the starting value)")

@@ -173,7 +173,23 @@ def precompute_log_I(tables, rows, kappa, nodes=16, chunk=16384, events=None, lo
                       s_per_point=(time.time() - t0) / max(n_pts, 1))
 
 
-def expand_orientations(rows, K, keep, seed=777, kappa_vmf=50.0):
+def jitter_masses(V, sigma, rng):
+    """multiply each component mass by exp(sigma * N(0, 1)) and keep m1 >= m2 (spins follow
+    their bodies). sigma = h/sqrt(6) matches the variance of the selection CIC tent in ln m."""
+    m1 = V[:, 0] * np.exp(sigma * rng.standard_normal(len(V)))
+    m2 = V[:, 1] * np.exp(sigma * rng.standard_normal(len(V)))
+    sw = m2 > m1
+    V[:, 0], V[:, 1] = np.where(sw, m2, m1), np.where(sw, m1, m2)
+    s1, s2 = V[:, 2:5].copy(), V[:, 5:8].copy()
+    V[sw, 2:5], V[sw, 5:8] = s2[sw], s1[sw]
+    for a, b in ((8, 9), (10, 11)):
+        if V.shape[1] > b:
+            ca, cb = V[:, a].copy(), V[:, b].copy()
+            V[sw, a], V[sw, b] = cb[sw], ca[sw]
+    return V
+
+
+def expand_orientations(rows, K, keep, seed=777, kappa_vmf=50.0, jitter=0.0):
     """K copies of each row in `keep` with fresh spin directions from the row's direction law
     (code 0 isotropic, 2 vMF about L; magnitudes and masses kept). Returns (virtual rows, group)
     where group maps each virtual row to its original row. The observed spin directions of a
@@ -189,16 +205,18 @@ def expand_orientations(rows, K, keep, seed=777, kappa_vmf=50.0):
         c = np.where(code == 2, c_vmf, c_iso)
         phi = 2 * np.pi * rng.random(len(V)); st = np.sqrt(np.clip(1 - c * c, 0, 1))
         V[:, a_cols[0]] = a * st * np.cos(phi); V[:, a_cols[1]] = a * st * np.sin(phi); V[:, a_cols[2]] = a * c
+    if jitter > 0:
+        V = jitter_masses(V, jitter, rng)
     return V, grp
 
 
-def expand_natal(rows, K, keep, spin, seed=778, kappa_vmf=50.0, natal_rows=None):
+def expand_natal(rows, K, keep, spin, seed=778, kappa_vmf=50.0, natal_rows=None, jitter=0.0):
     """As expand_orientations, and also integrate first-generation spin magnitudes over the natal
     law truncnorm(0, spin) on [0, 1] (defensive proposal 0.5 natal + 0.5 uniform, weights returned).
     Exact when the cascade proposal equals the target (w = 1): a record's weight does not depend on
     its own components' spins, so their observed magnitudes are independent natal draws."""
     from scipy.stats import truncnorm
-    V, grp = expand_orientations(rows, K, keep, seed=seed, kappa_vmf=kappa_vmf)
+    V, grp = expand_orientations(rows, K, keep, seed=seed, kappa_vmf=kappa_vmf, jitter=jitter)
     rng = np.random.default_rng(seed + 1)
     nat = truncnorm(0.0, 1.0 / spin, loc=0.0, scale=spin)
     logw = np.zeros(len(V))

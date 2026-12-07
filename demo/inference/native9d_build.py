@@ -107,11 +107,12 @@ def build(args, model, pl, M, n_seed, n_b, H, log=print):
                                             workers=W, padding_rows=pad, events=rest)
     if sel_ev:     # average these events' cascade integrals over K spin-direction draws per draw
         rlw = None
+        jit = float(getattr(args, "native9d_jitter", 0.0))   # ln-mass kernel (selection CIC tent: 0.0237)
         if getattr(args, "native9d_rb_natal", False):     # and first-generation magnitudes (exact at prop = theta)
             V, grp, rlw = NP9.expand_natal(rows0, K, ~pad, float(pl.PL_PROP_REF[2]), kappa_vmf=S9.AS_G1_KAPPA,
-                                           natal_rows=np.arange(N) < nA)
+                                           natal_rows=np.arange(N) < nA, jitter=jit)
         else:
-            V, grp = NP9.expand_orientations(rows0, K, ~pad, kappa_vmf=S9.AS_G1_KAPPA)
+            V, grp = NP9.expand_orientations(rows0, K, ~pad, kappa_vmf=S9.AS_G1_KAPPA, jitter=jit)
         sp2, st2 = NP9.precompute_sparse_parallel(args.native9d_tables, tab, V, kappa0, nodes=args.native9d_nodes,
                                                   workers=W, events=sel_ev, group=grp, n_virtual=K, row_logw=rlw)
         off = len(sp["pair_i"])

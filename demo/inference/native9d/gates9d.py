@@ -33,6 +33,7 @@ ORIENT = 1
 ORIENT_EVENTS = None
 POOL = 1
 RB = False
+JITTER = 0.0
 MAPS = {"NULL": "runs/BS4D_scan/NULL_f0.4/result.json", "REFRC": "runs/BS4D_scan/REFRC_f0.5/result.json"}
 
 
@@ -49,7 +50,7 @@ def make_args(n_seed, nodes, f_dep):
     return types.SimpleNamespace(
         likelihood="native9d", kappa=2.7, f_dep=f_dep, native9d_nodes=nodes,
         native9d_tables=os.path.join(WS, "native9d-scratch/tables/native9d_events.npz"), native9d_workers=8,
-        native9d_orient=ORIENT, native9d_orient_events=ORIENT_EVENTS, native9d_pool=POOL, native9d_rb_natal=RB,
+        native9d_orient=ORIENT, native9d_orient_events=ORIENT_EVENTS, native9d_pool=POOL, native9d_rb_natal=RB, native9d_jitter=JITTER,
         native9d_injections=os.path.join(WS, "native9d-scratch/tables/o1o4b_found_polar.npz"),
         native9d_targeted=os.path.join(WS, "native9d-scratch/tables/targeted_8192.npz"),
         catalog=os.path.join(WS, "inputs/full_o3_o4a_o4b_catalog_NAL_exNSBH_etafix.npz"),
@@ -329,7 +330,8 @@ def gnoise3(H, out, n_seed, nodes, keys=(11, 202, 3003), props=("final", "stage1
             res["%s_k%d" % (pname, key)] = dict(lnL=float(L), mu=float(mu), muA=float(muA),
                                                 **{k: np.asarray(v).tolist() for k, v in d.items()})
             print(pname, key, "lnL %.3f mu %.3f" % (float(L), float(mu)), flush=True)
-    res["names"] = B["tables"].names; res["theta"] = th
+            res["names"] = B["tables"].names; res["theta"] = th
+            json.dump(res, open(os.path.join(WS, "native9d-scratch/runs9d/%s_n%d.json" % (tag, n_seed)), "w"))
     out[tag] = res
     json.dump(res, open(os.path.join(WS, "native9d-scratch/runs9d/%s_n%d.json" % (tag, n_seed)), "w"))
 
@@ -381,9 +383,10 @@ def main():
     ap.add_argument("--orient-events", default=None)
     ap.add_argument("--pool", type=int, default=1)
     ap.add_argument("--rb", action="store_true", help="integrate first-generation magnitudes over the natal law")
+    ap.add_argument("--jitter", type=float, default=0.0)
     a = ap.parse_args()
-    global ORIENT, ORIENT_EVENTS, POOL, RB
-    ORIENT, ORIENT_EVENTS, POOL, RB = a.orient, a.orient_events, a.pool, a.rb
+    global ORIENT, ORIENT_EVENTS, POOL, RB, JITTER
+    ORIENT, ORIENT_EVENTS, POOL, RB, JITTER = a.orient, a.orient_events, a.pool, a.rb, a.jitter
     H = load_hml()
     out = json.load(open(a.out)) if os.path.exists(a.out) else {}
     if "g0" in a.gates:
