@@ -487,6 +487,9 @@ def log_likelihood_unmasked(x, P, dc=None):
 
 def log_likelihood(x, P, dc=None):
     """x (..., 9) physical rows in COORDS order; -inf off support. Safe under grad."""
+    if "cart" in P:                                 # replaced fit in the Cartesian-spin family
+        import cartesian9d_likelihood as C9
+        return C9.log_likelihood(x, P)
     x = jnp.asarray(x)
     good = support_mask(x, P)
     safe = jnp.where(good[..., None], x, P["x_safe"])
