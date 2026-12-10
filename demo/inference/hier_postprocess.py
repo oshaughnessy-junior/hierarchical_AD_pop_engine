@@ -24,6 +24,8 @@ def load(scan):
         f = os.path.join(d, "result.json")
         if os.path.exists(f):
             r = json.load(open(f)); r["tag"] = tag
+            if "lnL_heldout_mean" not in r:          # pre-held-out result format
+                r["lnL_heldout_mean"] = float("nan"); r["lnZ_heldout"] = float("nan")
             fr = os.path.join(d, "reeval_n8000.json")
             if os.path.exists(fr):
                 e = json.load(open(fr))
