@@ -100,11 +100,158 @@ def _log_p_mass_pl_cutoff(m, alpha, m_max):
     return jnp.logaddexp(jnp.log(1.0 - w) + log_pl, jnp.log(w) + log_pk)
 
 
+# opt-in RECENTRED proposal for the PL channel A (reassessment 2026-11-20): None
+# = committed M.make_proposal; (alpha, m_max, spin) = draw masses from the PL
+# target itself at that point (grid inverse CDF of frozen uniforms) and spins from
+# TN(0, spin)[0,1], so the natal IS weights are ~uniform there.  See the
+# RECENTRING note at SEED_GAUSS below for why this matters for the cascade.
+PL_PROP_REF = None
+PL_PROP_KEY = jax.random.PRNGKey(20261122)
+
+
+def _pl_ref_proposal(n_seed):
+    alpha, m_max, s = (float(x) for x in PL_PROP_REF)
+    k1, k2 = jax.random.split(PL_PROP_KEY)
+    g = np.asarray(_NORM_GRID)
+    pdf = np.exp(np.asarray(_log_p_mass_pl_cutoff(_NORM_GRID, alpha, m_max)))
+    cdf = np.concatenate([[0.0], np.cumsum(0.5 * (pdf[1:] + pdf[:-1]) * np.diff(g))])
+    cdf /= cdf[-1]
+    u = np.asarray(jax.random.uniform(k1, (n_seed,)))
+    m = jnp.asarray(np.interp(u, cdf, g))
+    c = _tn_draw(jax.random.uniform(k2, (n_seed,)), 0.0, s, 0.0, 1.0)
+    log_q = _log_p_mass_pl_cutoff(m, alpha, m_max) + M.log_p_spin(c, s)
+    return m, c, log_q
+
+
+# opt-in PATH-WEIGHTED cascade for the PL channel A (2026-11-28,
+# runs/BS_weights/DESIGN.md).  None = committed behaviour (weights 0.5(w_i+w_j)).
+# A dict switches channel A to red_team.pathweight_cascade: the cascade runs once
+# on a FIXED mass proposal (mixture of the PL target at several m_max plus a
+# uniform floor) at a reference spin scale, and theta enters through path
+# importance weights (masses) and reparameterised natal spins.  Keys:
+#   comps: [(weight, m_max), ...] PL(alpha) components; floor: weight of U[M_MIN, 70]
+#   alpha: PL slope of the components; spin0: reference spin scale of the shadow
+#   budget_scale: shadow depletion budget / f_dep (default 1.5, capped at 0.95/f_dep)
+#   steps_scale: shadow scan length / committed n_steps (default 1.0)
+#   spin_is: None = reparameterised spins (shadow at spin0, frozen pair sequence);
+#            {"comps": [(weight, scale), ...], "floor": w} = fixed spin proposal
+#            (TN(0, scale)[0,1] components plus a U[0,1] floor) with spin IS weights
+PL_PATHWEIGHT = None
+
+
+def _pl_mix_proposal(n_seed, spec):
+    """mixture mass proposal (grid inverse CDF of frozen uniforms, as
+    _pl_ref_proposal) and the frozen spin uniforms. One component with no floor
+    reproduces _pl_ref_proposal's masses exactly."""
+    k1, k2 = jax.random.split(PL_PROP_KEY)
+    g = np.asarray(_NORM_GRID)
+    alpha = float(spec.get("alpha", 0.0))
+    comps = [(float(w), float(mm)) for w, mm in spec["comps"]]
+    floor = float(spec.get("floor", 0.0))
+    wsum = sum(w for w, _ in comps) + floor
+    comps = [(w / wsum, mm) for w, mm in comps]; floor /= wsum
+    lo, hi = float(M.M_MIN), float(M_MAX_PROP)
+
+    def log_q(m):
+        terms = [math.log(w) + _log_p_mass_pl_cutoff(m, alpha, mm) for w, mm in comps]
+        if floor > 0:
+            terms.append(jnp.where((m >= lo) & (m <= hi), math.log(floor) - math.log(hi - lo), -jnp.inf))
+        if len(terms) == 1 and comps:
+            return _log_p_mass_pl_cutoff(m, alpha, comps[0][1])
+        if len(terms) == 1:
+            return terms[0]
+        return logsumexp(jnp.stack(terms), axis=0)
+
+    pdf = np.exp(np.asarray(log_q(_NORM_GRID)))
+    cdf = np.concatenate([[0.0], np.cumsum(0.5 * (pdf[1:] + pdf[:-1]) * np.diff(g))])
+    cdf /= cdf[-1]
+    u = np.asarray(jax.random.uniform(k1, (n_seed,)))
+    m = jnp.asarray(np.interp(u, cdf, g))
+    u_spin = jax.random.uniform(k2, (n_seed,))
+    return m, u_spin, log_q(m)
+
+
+def make_sampler_A_pathweight(n_seed, spec):
+    """Channel-A sampler with the path-weighted cascade (PL_PATHWEIGHT)."""
+    import red_team.pathweight_cascade as pwc
+    m_prop, u_spin, log_q_m = _pl_mix_proposal(n_seed, spec)
+    s0 = float(spec["spin0"])
+    sis = spec.get("spin_is")
+    if sis is None:
+        chi0 = _tn_draw(u_spin, 0.0, s0, 0.0, 1.0)
+        log_q_c = None
+    else:                                   # fixed spin mixture proposal, IS weights
+        k_lab = jax.random.fold_in(PL_PROP_KEY, 7)
+        ul = np.asarray(jax.random.uniform(k_lab, (n_seed,)))
+        sc = [(float(w), float(x)) for w, x in sis["comps"]]
+        fl = float(sis.get("floor", 0.0))
+        tot = sum(w for w, _ in sc) + fl
+        sc = [(w / tot, x) for w, x in sc]; fl /= tot
+        edges = np.cumsum([w for w, _ in sc] + [fl])
+        lab = np.searchsorted(edges, ul * edges[-1], side="right")
+        lab = np.minimum(lab, len(edges) - 1)
+        draws = [np.asarray(_tn_draw(u_spin, 0.0, x, 0.0, 1.0)) for _, x in sc] + [np.asarray(u_spin)]
+        chi0 = jnp.asarray(np.choose(lab, draws))
+        terms = [math.log(w) + M.log_p_spin(chi0, x) for w, x in sc]
+        if fl > 0:
+            terms.append(jnp.full_like(chi0, math.log(fl)))
+        log_q_c = logsumexp(jnp.stack(terms), axis=0)
+    bscale = float(spec.get("budget_scale", 1.5))
+    bscale = min(bscale, 0.95 / float(M.F_DEP))
+    fixed = dict(kernel_a=float(M.KERNEL_A), kernel_b=float(M.KERNEL_B), v_esc=float(M.V_ESC))
+    cfg = M.MCConfig(
+        m_min=jnp.asarray(M.M_MIN), m_max=jnp.asarray(M_MAX_PROP),
+        natal_spin_loc=jnp.asarray(M.CFG_SPIN_LOC0),
+        natal_spin_scale=jnp.asarray(M.CFG_SPIN_SCALE0),
+        kernel_a=jnp.asarray(fixed["kernel_a"]), kernel_b=jnp.asarray(fixed["kernel_b"]),
+        v_esc=jnp.asarray(fixed["v_esc"]), n_seed=int(n_seed),
+        depletion_fraction=float(M.F_DEP),
+        mu_natal=jnp.asarray(M.CFG_MU0), sigma_natal=jnp.asarray(M.CFG_SIGMA0),
+        proposal=lambda _k: (m_prop, chi0, log_q_m), weight_array=None)
+    sh = pwc.run_shadow(cfg, M.SAMPLER_KEY, budget_scale=bscale,
+                        steps_scale=float(spec.get("steps_scale", 1.0)))
+    evaluate = pwc.make_evaluator(sh)
+
+    def sampler_A(alpha, m_max, spin_scale, kernel_a, kernel_b, log_rate, v_esc):
+        for nm, v in (("kernel_a", kernel_a), ("kernel_b", kernel_b), ("v_esc", v_esc)):
+            if not isinstance(v, (int, float)) or float(v) != fixed[nm]:
+                raise NotImplementedError(f"PL_PATHWEIGHT: {nm} must stay fixed at {fixed[nm]}")
+        logw = _log_p_mass_pl_cutoff(m_prop, alpha, m_max) - log_q_m
+        if log_q_c is None:
+            chi = _tn_draw(u_spin, 0.0, spin_scale, 0.0, 1.0)
+        else:
+            chi = chi0
+            logw = logw + M.log_p_spin(chi0, spin_scale) - log_q_c
+        rec, w_eff, _diag = evaluate(logw, chi)
+        samples = rec
+        if M.ISOTROPIC_SPIN:
+            n = samples.shape[0]
+            cost = jax.random.uniform(M.SPIN_ORIENT_KEY, (n, 2), minval=-1.0, maxval=1.0)
+            samples = samples.at[:, 2].multiply(cost[:, 0])
+            samples = samples.at[:, 3].multiply(cost[:, 1])
+        benign = jnp.asarray([10.0, 8.0, 0.0, 0.0])
+        samples = jnp.where(jnp.isfinite(samples), samples, benign[None, :])
+        log_w = jnp.log(jnp.maximum(w_eff, 1e-300))
+        log_w = log_w - logsumexp(log_w) + log_rate
+        return samples, log_w
+
+    sampler_A.shadow = sh
+    sampler_A.spec = dict(spec)
+    sampler_A.evaluate = evaluate
+    sampler_A.natal = dict(m=m_prop, u_spin=u_spin, log_q_m=log_q_m, chi0=chi0, log_q_c=log_q_c)
+    return sampler_A
+
+
 def make_sampler_A_mmax(n_seed):
     """Channel-A sampler: isotropic power-law natal with a FREE high-mass cutoff
     m_max, feeding the (faint) cascade. Replicates M.make_sampler_fn's IS machinery
     but threads a differentiable m_max through the target density."""
-    m_prop, chi_prop, log_q = M.make_proposal(n_seed)
+    if PL_PATHWEIGHT is not None:
+        return make_sampler_A_pathweight(n_seed, PL_PATHWEIGHT)
+    if PL_PROP_REF is None:
+        m_prop, chi_prop, log_q = M.make_proposal(n_seed)
+    else:
+        m_prop, chi_prop, log_q = _pl_ref_proposal(n_seed)
 
     def proposal(_key):
         return m_prop, chi_prop, log_q
@@ -148,7 +295,7 @@ def make_sampler_A_mmax(n_seed):
     return sampler_A
 
 
-def make_sampler_alignedseed(n_seed):
+def make_sampler_alignedseed(n_seed, exact=None):
     """Channel-B REPLACEMENT (--aligned-seed): the aligned low-mass Gaussian is the
     SEED pool of a real exchange cascade; chi_eff via the smooth, differentiable
     generation-aware tilt moments (Prototype 6) with a frozen-z reparametrisation.
@@ -158,8 +305,19 @@ def make_sampler_alignedseed(n_seed):
     variables dict are UNCHANGED -- but the four are reinterpreted as the aligned
     SEED: mass ~ truncnorm(mu_B, sig_B)[lo,hi], natal spin MAGNITUDE ~ truncnorm
     (mu_chiB, sig_chiB)[0,1] (aligned -> +1 tilt at 1g).  Takes v_esc as a 6th arg
-    (fixed; hard/soft retention set by the caller like channel A)."""
-    m_prop, chi_prop, log_q = M.make_proposal(n_seed)
+    (fixed; hard/soft retention set by the caller like channel A).
+
+    exact=(mu, sig, chi_mu, chi_sig): natal pool drawn from that target itself
+    (uniform IS weights there), so the occupancy-driven cascade is exact at it."""
+    if exact is None:
+        m_prop, chi_prop, log_q = M.make_proposal(n_seed)
+    else:
+        _mu, _sg, _cm, _cs = (float(x) for x in exact)
+        _k1, _k2 = jax.random.split(AS_C_PROP_KEY)
+        m_prop = _tn_draw(jax.random.uniform(_k1, (n_seed,)), _mu, _sg, AS_SEED_LO, AS_SEED_HI)
+        chi_prop = _tn_draw(jax.random.uniform(_k2, (n_seed,)), _cm, _cs, 0.0, 1.0)
+        log_q = (_tn_logpdf_trunc(m_prop, _mu, _sg, AS_SEED_LO, AS_SEED_HI)
+                 + _tn_logpdf_trunc(chi_prop, _cm, _cs, 0.0, 1.0))
 
     def _cfg(weight_array, v_esc=M.V_ESC):
         return M.MCConfig(
@@ -286,6 +444,10 @@ N_C = 2500                           # channel-C sample count (analytic: cheap)
 # B_b (alignedseed gap-filler): the aligned-seed cascade shape is PINNED at the
 # borrowed field values (only the rate log_R_C is free) -- the B_b identity.
 AS_MU_C, AS_SIG_C, AS_CHIMU_C, AS_CHISIG_C = 9.5, 1.0, 0.10, 0.05
+# reassessment 2026-11-20: draw the channel-C aligned-seed natal pool from its
+# PINNED target (proposal == target), so its cascade is exact. Off = committed.
+AS_C_PROP_EXACT = False
+AS_C_PROP_KEY = jax.random.PRNGKey(20261123)
 C_KEY = jax.random.PRNGKey(20260721)
 
 
@@ -308,7 +470,177 @@ def make_channelC_sampler(n_c):
     return sampler_C
 
 
+# ---- opt-in GAUSSIAN-SEEDED channel A (--seed-gauss; reassessment 2026-11-20) --
+# Channel A natal mass = truncnorm(mu_A, sig_A) on [M.M_MIN, M_MAX_PROP] instead
+# of the flat power law with a smooth m_max cutoff; natal spin unchanged
+# (isotropic truncnorm, scale spin_chi).  Same IS machinery as make_sampler_A_mmax
+# (frozen proposal, theta enters only through weight_array), but with its OWN
+# frozen proposal concentrated on the seed range, because the cascade draws pairs
+# by OCCUPANCY (not by weight): seeds far from the target still pair and carry
+# half their partner's weight, so a broad proposal smears a narrow seed.
+# Proposal masses: SEED_PROP_FRAC * truncnorm(SEED_PROP_MU, SEED_PROP_SIG) +
+# (1 - SEED_PROP_FRAC) * log-uniform, both on [M.M_MIN, M_MAX_PROP].  Spins: the
+# committed proposal law (0.7 truncnorm(0, 0.08) + 0.3 U[0,1]).  All OFF unless
+# --seed-gauss (the committed sampler is untouched).
+# RECENTRING. The merger weight is 0.5(w_i + w_j), not w_i*w_j, so the cascade
+# is exact only where the natal IS weights are uniform. Setting SEED_PROP_FRAC = 1
+# and SEED_PROP_SPIN = s makes the proposal EQUAL to the target at (mu, sig, s) =
+# (SEED_PROP_MU, SEED_PROP_SIG, SEED_PROP_SPIN); a fit then iterates "optimize,
+# move the proposal to the optimum" (hier_map_laplace.py).  Measured at
+# (10, 1.5), f_dep 0.7: the broad default proposal puts 5.8% of merger weight at
+# m1 > 40 against 2.3% with the proposal equal to the target.
+SEED_GAUSS = False                   # master switch (set by --seed-gauss)
+SEED_PROP_MU, SEED_PROP_SIG, SEED_PROP_FRAC = 10.5, 3.0, 0.8
+SEED_PROP_SPIN = None                # None = committed spin proposal; float = TN(0, s)[0,1]
+SEED_PROP_KEY = jax.random.PRNGKey(20261120)
+
+
+def _tn_draw(u, loc, sc, lo, hi):
+    """inverse-CDF truncnorm(loc, sc)[lo, hi] draw from frozen uniforms u."""
+    from jax.scipy.special import ndtri
+    from jax.scipy.stats import norm as _jn
+    clo = _jn.cdf((lo - loc) / sc)
+    chi_ = _jn.cdf((hi - loc) / sc)
+    x = loc + sc * ndtri(clo + u * (chi_ - clo))
+    return jnp.clip(x, lo + 1e-9 * (hi - lo), hi - 1e-9 * (hi - lo))
+
+
+def make_seed_gauss_proposal(n_seed):
+    from jax.scipy.special import ndtri
+    from jax.scipy.stats import norm as _jn
+    lo, hi = float(M.M_MIN), float(M_MAX_PROP)
+    k1, k2, k3, k4, k5, k6 = jax.random.split(SEED_PROP_KEY, 6)
+    pick = jax.random.uniform(k1, (n_seed,)) < SEED_PROP_FRAC
+    clo = _jn.cdf((lo - SEED_PROP_MU) / SEED_PROP_SIG)
+    chi_ = _jn.cdf((hi - SEED_PROP_MU) / SEED_PROP_SIG)
+    m_tn = SEED_PROP_MU + SEED_PROP_SIG * ndtri(
+        clo + jax.random.uniform(k2, (n_seed,)) * (chi_ - clo))
+    m_lu = lo * (hi / lo) ** jax.random.uniform(k3, (n_seed,))
+    if SEED_PROP_FRAC >= 1.0:            # proposal == truncnorm target (recentred)
+        m = _tn_draw(jax.random.uniform(k2, (n_seed,)), SEED_PROP_MU, SEED_PROP_SIG, lo, hi)
+        log_q_m = _tn_logpdf_trunc(m, SEED_PROP_MU, SEED_PROP_SIG, lo, hi)
+    else:
+        m = jnp.clip(jnp.where(pick, m_tn, m_lu), lo * (1 + 1e-9), hi * (1 - 1e-9))
+        log_q_m = jnp.logaddexp(
+            math.log(SEED_PROP_FRAC) + _tn_logpdf_trunc(m, SEED_PROP_MU, SEED_PROP_SIG, lo, hi),
+            math.log(1.0 - SEED_PROP_FRAC) - jnp.log(m) - math.log(math.log(hi / lo)))
+    if SEED_PROP_SPIN is not None:       # spin proposal == truncnorm(0, s)[0,1] target
+        c = _tn_draw(jax.random.uniform(k5, (n_seed,)), 0.0, float(SEED_PROP_SPIN), 0.0, 1.0)
+        return m, c, log_q_m + M.log_p_spin(c, float(SEED_PROP_SPIN))
+    s0, ftn = 0.08, 0.7                  # committed spin proposal (plpeak make_proposal)
+    pick_c = jax.random.uniform(k4, (n_seed,)) < ftn
+    c_tn = s0 * jax.random.truncated_normal(k5, 0.0, 1.0 / s0, (n_seed,))
+    c = jnp.where(pick_c, c_tn, jax.random.uniform(k6, (n_seed,)))
+    log_q_c = jnp.logaddexp(math.log(ftn) + _tn_logpdf_trunc(c, 0.0, s0, 0.0, 1.0),
+                            math.log(1.0 - ftn))
+    return m, c, log_q_m + log_q_c
+
+
+def make_sampler_A_gauss(n_seed):
+    """Channel-A sampler for --seed-gauss: isotropic truncnorm(mu_A, sig_A) natal
+    feeding the cascade.  Mirrors make_sampler_A_mmax line for line except for the
+    proposal and the mass target."""
+    m_prop, chi_prop, log_q = make_seed_gauss_proposal(n_seed)
+
+    def proposal(_key):
+        return m_prop, chi_prop, log_q
+
+    def _cfg(weight_array, kernel_a=M.KERNEL_A, kernel_b=M.KERNEL_B, v_esc=M.V_ESC):
+        return M.MCConfig(
+            m_min=jnp.asarray(M.M_MIN), m_max=jnp.asarray(M_MAX_PROP),
+            natal_spin_loc=jnp.asarray(M.CFG_SPIN_LOC0),
+            natal_spin_scale=jnp.asarray(M.CFG_SPIN_SCALE0),
+            kernel_a=jnp.asarray(kernel_a), kernel_b=jnp.asarray(kernel_b),
+            v_esc=jnp.asarray(v_esc), n_seed=int(n_seed),
+            depletion_fraction=float(M.F_DEP),
+            mu_natal=jnp.asarray(M.CFG_MU0), sigma_natal=jnp.asarray(M.CFG_SIGMA0),
+            proposal=proposal, weight_array=weight_array)
+
+    log_p_cfg = M._natal_log_pdf_jax(m_prop, chi_prop, _cfg(None))
+
+    def sampler_A(mu_A, sig_A, spin_scale, kernel_a, kernel_b, log_rate, v_esc):
+        log_p_target = (_tn_logpdf_trunc(m_prop, mu_A, sig_A, M.M_MIN, M_MAX_PROP)
+                        + M.log_p_spin(chi_prop, spin_scale))
+        weight_array = jnp.exp(log_p_target - log_p_cfg)
+        out = M.particle_mc_jax_soft(
+            _cfg(weight_array, kernel_a, kernel_b, v_esc), M.SAMPLER_KEY)
+        samples = out["mergers"][:, :4]
+        if M.ISOTROPIC_SPIN:
+            n = samples.shape[0]
+            cost = jax.random.uniform(M.SPIN_ORIENT_KEY, (n, 2), minval=-1.0, maxval=1.0)
+            samples = samples.at[:, 2].multiply(cost[:, 0])
+            samples = samples.at[:, 3].multiply(cost[:, 1])
+        w_eff = out["w_mergers"] * out["step_active"]
+        benign = jnp.asarray([10.0, 8.0, 0.0, 0.0])
+        samples = jnp.where(jnp.isfinite(samples), samples, benign[None, :])
+        log_w = jnp.log(jnp.maximum(w_eff, 1e-300))
+        log_w = log_w - logsumexp(log_w) + log_rate
+        return samples, log_w
+
+    return sampler_A
+
+
+# ---- opt-in FIELD variants for channel B (--field; reassessment 2026-11-20) ----
+#   default : committed behaviour (aligned Gaussian / --channel-b-mix / --aligned-seed)
+#   none    : no channel B at all (channel A alone)
+#   broadpl : non-cascading aligned field with a BROAD power-law mass law
+#             m^-alpha_B on [FIELD_MLO, FIELD_MHI] (no peak), exact inverse-CDF
+#             draws from frozen uniforms (smooth in alpha_B, equal weights)
+#   shared  : non-cascading aligned field whose mass law IS channel A's natal
+#             truncnorm(mu_A, sig_A)[M.M_MIN, M_MAX_PROP] (one natal population,
+#             two channels); exact reparametrised draws.
+# Both: iid pair, sorted (as make_channelB_mix_sampler); aligned spin
+# chi ~ N(mu_chiB, sig_chiB) in both columns; rate log_R_B.  The channel-B
+# kwarg names are REUSED (alpha_B = field slope, mu_chiB/sig_chiB = field spins).
+FIELD = "default"
+FIELD_MLO, FIELD_MHI = 5.0, 80.0
+FIELD_KEY = jax.random.PRNGKey(20261121)
+
+
+def make_field_sampler(n_b, kind):
+    from jax.scipy.special import ndtri
+    from jax.scipy.stats import norm as _jn
+    u_m = jax.random.uniform(FIELD_KEY, (n_b, 2), minval=1e-12, maxval=1.0 - 1e-12)
+    z_chi = jax.random.normal(jax.random.fold_in(FIELD_KEY, 1), (n_b,))
+
+    def _pair(m):
+        return jnp.maximum(m[:, 0], m[:, 1]), jnp.minimum(m[:, 0], m[:, 1])
+
+    def _out(m1, m2, mu_chi, sig_chi, log_R):
+        chi = jnp.clip(mu_chi + sig_chi * z_chi, -0.99, 0.99)
+        s = jnp.stack([m1, m2, chi, chi], axis=1)
+        return s, jnp.full((n_b,), log_R - math.log(n_b))
+
+    if kind == "broadpl":
+        L = math.log(FIELD_MHI / FIELD_MLO)
+
+        def sampler_F(alpha, mu_chi, sig_chi, log_R):
+            # inverse CDF of m^-alpha on [lo,hi], b = 1-alpha, written so b -> 0
+            # (alpha = 1) is the log-uniform limit with no pole.
+            b = 1.0 - alpha
+            b_s = jnp.where(jnp.abs(b) < 1e-6, 1e-6, b)
+            m = FIELD_MLO * jnp.exp(jnp.log1p(u_m * jnp.expm1(b_s * L)) / b_s)
+            m1, m2 = _pair(m)
+            return _out(m1, m2, mu_chi, sig_chi, log_R)
+    elif kind == "shared":
+        lo, hi = float(M.M_MIN), float(M_MAX_PROP)
+
+        def sampler_F(mu, sig, mu_chi, sig_chi, log_R):
+            clo = _jn.cdf((lo - mu) / sig)
+            chi_ = _jn.cdf((hi - mu) / sig)
+            m = mu + sig * ndtri(clo + u_m * (chi_ - clo))
+            m = jnp.clip(m, lo * 1.001, hi * 0.999)
+            m1, m2 = _pair(m)
+            return _out(m1, m2, mu_chi, sig_chi, log_R)
+    else:
+        raise ValueError(f"unknown field kind {kind!r}")
+    return sampler_F
+
+
 def make_combined_pl(n_seed_A, n_b):
+    if SEED_GAUSS or FIELD != "default":
+        return make_combined_hier(n_seed_A, n_b)
+    samp_A = make_sampler_A_mmax(n_seed_A)       # power-law natal, FREE m_max, cascade
     samp_A = make_sampler_A_mmax(n_seed_A)       # power-law natal, FREE m_max, cascade
     # channel B: non-cascading aligned Gaussian (default) OR the REAL aligned-seed
     # exchange cascade with differentiable tilt-moment chi_eff (--aligned-seed).
@@ -346,7 +678,8 @@ def make_combined_pl(n_seed_A, n_b):
     if CHANNEL_C in ("pl", "gauss"):
         samp_C = make_channelC_sampler(N_C)
     elif CHANNEL_C == "alignedseed":
-        samp_C = make_sampler_alignedseed(N_C)
+        samp_C = make_sampler_alignedseed(
+            N_C, exact=(AS_MU_C, AS_SIG_C, AS_CHIMU_C, AS_CHISIG_C) if AS_C_PROP_EXACT else None)
 
     def combined(*, alpha_A, m_max_A, spin_chi, mu_B, sig_B, mu_chiB, sig_chiB,
                  log_R_A, log_R_B, v_esc, sigq_2g=None, gamma_2g=None, kernel_b1=None,
@@ -374,6 +707,154 @@ def make_combined_pl(n_seed_A, n_b):
             parts_s.append(sC); parts_lw.append(lwC)
         return jnp.concatenate(parts_s, 0), jnp.concatenate(parts_lw, 0)
     sA0, _ = samp_A(2.0, 50.0, 0.1, M.KERNEL_A, M.KERNEL_B, 0.0, M.V_ESC)
+    return combined, int(sA0.shape[0])
+
+
+# ---- opt-in NATIVE4D event likelihoods (--likelihood native4d) ----------------
+# Revised per-event fits in (Mc_source, eta, chi_eff, z) (gw-event-likelihood-fits,
+# backend native_spin_base_redshift) replace the 3D NAL Gaussians where a fit exists;
+# the other events keep their 3D NAL. z is integrated per event against the
+# population law p(z|kappa) ~ dVc/dz (1+z)^(kappa-1) on (0, 2.5] by fixed quadrature,
+# and selection uses pdet(m1, m2, z) from the refinedz grid integrated over the same
+# p(z|kappa). Rates are then per year of detector time (T_obs from the grid
+# metadata), so log_R values differ from the nal3d runs by about -log(T_obs) plus
+# the selection-grid change. See native4d_likelihood.py / native4d_population.py.
+def _native4d_model(args, comb, variables, constants, zc, init_vals=None):
+    import numpyro
+    import native4d_population as NP
+    NP.install_rift_stub()
+    mc_ref = None
+    if args.native4d_window:
+        # population draw positions barely move with theta (IS-reweighted frozen proposals),
+        # so one reference draw sizes the per-event chirp-mass windows
+        ref = {k: float((init_vals or {}).get(k, np.median(np.asarray(variables[k].sample(jax.random.PRNGKey(0), (2001,))))))
+               for k in variables if k != "kappa"}
+        s0, _ = comb(**constants, **ref)
+        mc_ref = np.asarray(NP.mc_eta_chieff(jnp.asarray(s0))[:, 0])
+    like = NP.HybridPoissonLikelihood(zc, args.native4d_tables, args.pdet_z_grid,
+                                      tiers=tuple(args.native4d_tiers.split(",")),
+                                      nodes=args.native4d_nodes, T_obs=args.t_obs, mc_ref=mc_ref)
+    if like.window is not None:
+        print(f"NATIVE4D window: {len(like.window.buckets)} buckets, {like.window.cost_fraction:.3f} of the "
+              f"unwindowed event-sample work")
+    kappa_fixed = float(args.kappa)
+    print(f"NATIVE4D: {like.n4} events with 4D fits ({args.native4d_tiers}), {like.n3} on 3D NAL; "
+          f"kappa {'FREE' if args.free_kappa else '= %g' % kappa_fixed}; T_obs = {like.T_obs:.4f} yr; "
+          f"selection = {args.pdet_z_grid} (z-resolved; --pdet-grid/--real-pdet ignored)")
+
+    def model(T_obs):
+        params = {k: numpyro.sample(k, variables[k]) for k in sorted(variables)}
+        kappa = params.pop("kappa", kappa_fixed)
+        s, lw = comb(**constants, **params)
+        lnL, diag = like(s, lw, kappa)
+        if like.window is not None:   # a too-short window slice would silently drop draws
+            lnL = jnp.where(diag["window_overflow"] > 0, -jnp.inf, lnL)
+        numpyro.factor("log_likelihood", jnp.nan_to_num(lnL, nan=-jnp.inf, posinf=-jnp.inf, neginf=-jnp.inf))
+    return model, like
+
+
+def _map_or_grad(args, model, T_obs, variables, init_vals):
+    """--mode grad: time value_and_grad of -log p at the init point.
+    --mode map: Adam on the unconstrained coordinates, objective -log p(theta) in the
+    constrained space (no Jacobian), fixed sampler keys; checkpoint every --map-ckpt steps."""
+    import json, pickle, time
+    from jax.example_libraries import optimizers
+    from numpyro.distributions.transforms import biject_to
+    from numpyro.infer.util import log_density
+    names = sorted(variables)
+    tr = {k: biject_to(variables[k].support) for k in names}
+    T = jnp.asarray(T_obs)
+
+    def constrain(u):
+        return {k: tr[k](u[k]) for k in names}
+
+    def objective(u):
+        return -log_density(model, (T,), {}, constrain(u))[0]
+    start = {k: float(init_vals.get(k, np.median(np.asarray(variables[k].sample(jax.random.PRNGKey(0), (2001,))))))
+             for k in names}
+    u0 = {k: jnp.asarray(tr[k].inv(jnp.asarray(v))) for k, v in start.items()}
+    vg = jax.jit(jax.value_and_grad(objective))
+    os.makedirs(args.outdir, exist_ok=True)
+    t0 = time.time(); v, g = vg(u0); jax.block_until_ready(g); t_first = time.time() - t0
+    t0 = time.time(); v, g = vg(u0); jax.block_until_ready(g); t_grad = time.time() - t0
+    print(f"value_and_grad: first call (compile+run) {t_first:.1f}s, repeat {t_grad:.1f}s; "
+          f"-log p = {float(v):.4f}; grad finite: {all(bool(jnp.isfinite(x)) for x in g.values())}", flush=True)
+    for k in names:
+        print(f"  d(-log p)/du[{k}] = {float(g[k]):+.4e}")
+    if args.mode == "grad":
+        return 0
+    ckpt = os.path.join(args.outdir, "map_ckpt.pkl")
+    opt_init, opt_update, get_params = optimizers.adam(args.map_lr)
+    state, hist, step0 = opt_init(u0), [], 0
+    if os.path.exists(ckpt):
+        with open(ckpt, "rb") as f:
+            c = pickle.load(f)
+        state, hist, step0 = optimizers.pack_optimizer_state(c["state"]), c["hist"], c["step"]
+        print(f"MAP: resuming at step {step0}", flush=True)
+    upd = jax.jit(lambda i, gr, st: opt_update(i, gr, st))
+    for i in range(step0, args.map_steps):
+        t0 = time.time(); u = get_params(state); v, g = vg(u)
+        theta = {k: float(x) for k, x in constrain(u).items()}
+        hist.append(dict(step=i, neg_log_p=float(v), theta=theta, seconds=time.time() - t0))
+        print(f"MAP step {i}: -log p = {float(v):.4f} ({time.time() - t0:.1f}s) "
+              + " ".join(f"{k}={theta[k]:.4g}" for k in names), flush=True)
+        state = upd(i, g, state)
+        if (i + 1) % args.map_ckpt == 0 or i + 1 == args.map_steps:
+            with open(ckpt + ".tmp", "wb") as f:
+                pickle.dump(dict(state=optimizers.unpack_optimizer_state(state), hist=hist, step=i + 1), f)
+            os.replace(ckpt + ".tmp", ckpt)
+    best = min(hist, key=lambda h: h["neg_log_p"])
+    with open(os.path.join(args.outdir, "map_result.json"), "w") as f:
+        json.dump(dict(best=best, last=hist[-1], n_steps=len(hist), lr=args.map_lr, init=start,
+                       likelihood=args.likelihood, kappa=args.kappa, free_kappa=args.free_kappa,
+                       n_seed=args.n_seed, n_b=args.n_b, history=hist), f, indent=1)
+    print(f"MAP best at step {best['step']}: -log p = {best['neg_log_p']:.4f}", flush=True)
+    return 0
+
+
+def make_combined_hier(n_seed_A, n_b):
+    """--seed-gauss and/or --field {none,broadpl,shared}: channel A is the
+    Gaussian-seeded (or committed PL) cascade, channel B one of the field
+    variants.  Channel C, the 2g kernel and a free b1 are not wired here."""
+    if CHANNEL_C != "off":
+        raise SystemExit("--seed-gauss/--field do not support --channel-c")
+    if FIELD == "shared" and not SEED_GAUSS:
+        raise SystemExit("--field shared needs --seed-gauss (it shares mu_A, sig_A)")
+    samp_A = make_sampler_A_gauss(n_seed_A) if SEED_GAUSS else make_sampler_A_mmax(n_seed_A)
+    if FIELD in ("broadpl", "shared"):
+        samp_B = make_field_sampler(n_b, FIELD)
+    elif FIELD == "default":
+        samp_B = (make_sampler_alignedseed(n_b) if ALIGNED_SEED
+                  else make_channelB_mix_sampler(n_b) if CHANNEL_B_MIX
+                  else tc.make_channelB_sampler(n_b))
+    else:
+        samp_B = None
+
+    def combined(*, spin_chi, log_R_A, v_esc, alpha_A=None, m_max_A=None,
+                 mu_A=None, sig_A=None, mu_B=None, sig_B=None, mu_chiB=None,
+                 sig_chiB=None, log_R_B=None, f_peakB=None, alpha_B=None):
+        if SEED_GAUSS:
+            sA, lwA = samp_A(mu_A, sig_A, spin_chi, M.KERNEL_A, M.KERNEL_B, log_R_A, v_esc)
+        else:
+            sA, lwA = samp_A(alpha_A, m_max_A, spin_chi, M.KERNEL_A, M.KERNEL_B, log_R_A, v_esc)
+        if samp_B is None:
+            return sA, lwA
+        if FIELD == "broadpl":
+            sB, lwB = samp_B(alpha_B, mu_chiB, sig_chiB, log_R_B)
+        elif FIELD == "shared":
+            sB, lwB = samp_B(mu_A, sig_A, mu_chiB, sig_chiB, log_R_B)
+        elif ALIGNED_SEED:
+            sB, lwB = samp_B(mu_B, sig_B, mu_chiB, sig_chiB, log_R_B, v_esc)
+        elif CHANNEL_B_MIX:
+            sB, lwB = samp_B(mu_B, sig_B, mu_chiB, sig_chiB, log_R_B, f_peakB, alpha_B)
+        else:
+            sB, lwB = samp_B(mu_B, sig_B, mu_chiB, sig_chiB, log_R_B)
+        return jnp.concatenate([sA, sB], 0), jnp.concatenate([lwA, lwB], 0)
+
+    if SEED_GAUSS:
+        sA0, _ = samp_A(10.0, 1.5, 0.1, M.KERNEL_A, M.KERNEL_B, 0.0, M.V_ESC)
+    else:
+        sA0, _ = samp_A(2.0, 50.0, 0.1, M.KERNEL_A, M.KERNEL_B, 0.0, M.V_ESC)
     return combined, int(sA0.shape[0])
 
 
@@ -563,6 +1044,23 @@ def main():
     p.add_argument("--fix-c-shape", action="store_true",
                    help="gauss only: PIN (mu_C, sig_C) instead of sampling them")
     p.add_argument("--n-c", type=int, default=2500)
+    # ---- opt-in fully hierarchical variants (reassessment 2026-11-20) ---------
+    p.add_argument("--seed-gauss", action="store_true",
+                   help="channel A natal mass = truncnorm(mu_A, sig_A) (SAMPLED) instead of "
+                        "the flat PL with free m_max_A; alpha_A/m_max_A are then unused.")
+    p.add_argument("--mu-a-min", type=float, default=5.0)
+    p.add_argument("--mu-a-max", type=float, default=20.0)
+    p.add_argument("--sig-a-min", type=float, default=0.3)
+    p.add_argument("--sig-a-max", type=float, default=5.0)
+    p.add_argument("--field", default="default", choices=["default", "none", "broadpl", "shared"],
+                   help="channel B: default = committed (Gaussian / --channel-b-mix / "
+                        "--aligned-seed); none = no field; broadpl = aligned PL m^-alpha_B on "
+                        "[field-mlo, field-mhi], no peak; shared = aligned field with channel "
+                        "A's natal truncnorm(mu_A, sig_A) (needs --seed-gauss).")
+    p.add_argument("--field-mlo", type=float, default=5.0)
+    p.add_argument("--field-mhi", type=float, default=80.0)
+    p.add_argument("--field-alpha-min", type=float, default=-4.0)
+    p.add_argument("--field-alpha-max", type=float, default=8.0)
     # ---- chain initialization at a known good point (Fig 3 construction) ------
     p.add_argument("--seed", type=int, default=0,
                    help="NUTS PRNG seed (was hard-coded 0). Distinct seeds give "
@@ -585,7 +1083,33 @@ def main():
     p.add_argument("--checkpoint-exit-code", type=int, default=85,
                    help="exit code emitted on an exit-driven checkpoint (must match the sub's "
                         "checkpoint_exit_code); only used when --max-wall-s is set.")
+    # ---- opt-in native4d event likelihoods + redshift population (additive) ----
+    p.add_argument("--likelihood", default="nal3d", choices=["nal3d", "native4d"],
+                   help="nal3d = committed 3D NAL Gaussians (default); native4d = revised 4D fits "
+                        "(Mc_source, eta, chi_eff, z) where available, 3D NAL otherwise")
+    p.add_argument("--kappa", type=float, default=2.7,
+                   help="native4d: redshift law p(z) ~ dVc/dz (1+z)^(kappa-1) on (0, 2.5]; fixed value / init")
+    p.add_argument("--free-kappa", action="store_true", help="native4d: sample kappa ~ U[kappa-min, kappa-max]")
+    p.add_argument("--kappa-min", type=float, default=-2.0)
+    p.add_argument("--kappa-max", type=float, default=8.0)
+    p.add_argument("--native4d-tables", default=os.path.join(_HERE, "../../../runs/A_tables/native4d_events.npz"),
+                   help="per-event table from native4d_event_tables.py (packed fits + quadrature ranges)")
+    p.add_argument("--native4d-tiers", default="primary",
+                   help="'primary' = 20261110 long-EM collection only; 'primary,alt' also fills fallback "
+                        "events from the consumer-selection collections")
+    p.add_argument("--native4d-nodes", type=int, default=48, help="Gauss-Legendre nodes in log Mc_det per event")
+    p.add_argument("--native4d-window", action="store_true",
+                   help="restrict each event's integral to population draws inside its source chirp-mass "
+                        "window (faster; check against the full sum with native4d_window_check.py)")
+    p.add_argument("--pdet-z-grid", default=os.path.join(_HERE, "../../../inputs/combined_pdet_grid_mmin2_refinedz.npz"),
+                   help="native4d: z-resolved pdet(m1, m2, z) grid")
+    p.add_argument("--t-obs", type=float, default=None, help="native4d: T_obs [yr]; default from the pdet grid metadata")
+    p.add_argument("--map-steps", type=int, default=300, help="--mode map: Adam steps")
+    p.add_argument("--map-lr", type=float, default=0.02, help="--mode map: Adam step size (unconstrained coords)")
+    p.add_argument("--map-ckpt", type=int, default=5, help="--mode map: checkpoint interval (steps)")
     args = p.parse_args()
+    if args.free_kappa and args.likelihood != "native4d":
+        raise SystemExit("--free-kappa needs --likelihood native4d")
     global CHANNEL_C, C_MLO, C_MHI, C_ALPHA, C_QA, C_QB, C_CHI_SIG, N_C
     global AS_MU_C, AS_SIG_C, AS_CHIMU_C, AS_CHISIG_C
     global ALIGNED_SEED, AS_F_DEP, AS_SEED_LO, AS_SEED_HI, AS_TWOG_MEMORY
@@ -675,6 +1199,20 @@ def main():
                  f"aligned-seed cascade pinned at ({AS_MU_C},{AS_SIG_C},{AS_CHIMU_C},{AS_CHISIG_C}), "
                  f"as_f_dep={args.as_f_dep}")
               + f"; n_c={N_C}, rate log_R_C free")
+    global SEED_GAUSS, FIELD, FIELD_MLO, FIELD_MHI
+    if args.seed_gauss:
+        SEED_GAUSS = True
+        print(f"SEED-GAUSS channel A: natal truncnorm(mu_A, sig_A)[{M.M_MIN},{M_MAX_PROP}], "
+              f"mu_A ~ U[{args.mu_a_min},{args.mu_a_max}], sig_A ~ U[{args.sig_a_min},"
+              f"{args.sig_a_max}]; proposal {SEED_PROP_FRAC}*TN({SEED_PROP_MU},{SEED_PROP_SIG})"
+              f" + log-uniform")
+    if args.field != "default":
+        if args.channel_b_mix or args.aligned_seed:
+            raise SystemExit("--field {none,broadpl,shared} replaces channel B; drop "
+                             "--channel-b-mix / --aligned-seed")
+        FIELD = args.field
+        FIELD_MLO, FIELD_MHI = float(args.field_mlo), float(args.field_mhi)
+        print(f"FIELD = {FIELD}" + (f" on [{FIELD_MLO},{FIELD_MHI}]" if FIELD == "broadpl" else ""))
     comb, nA = make_combined_pl(args.n_seed, args.n_b)
 
     TRUTH = dict(alpha_A=2.0, m_max_A=50.0, spin_chi=0.05, mu_B=9.0, sig_B=1.2,
@@ -686,6 +1224,17 @@ def main():
             TRUTH["mu_C"] = args.c_mu; TRUTH["sig_C"] = args.c_sig
     if args.channel_b_mix:
         TRUTH["f_peakB"] = 0.6; TRUTH["alpha_B"] = 1.5
+    if args.seed_gauss:
+        del TRUTH["alpha_A"], TRUTH["m_max_A"]
+        TRUTH["mu_A"] = 10.0; TRUTH["sig_A"] = 1.5
+    if args.field in ("none", "broadpl", "shared"):
+        for k in ("mu_B", "sig_B"):
+            TRUTH.pop(k, None)
+        if args.field == "none":
+            for k in ("mu_chiB", "sig_chiB", "log_R_B"):
+                TRUTH.pop(k, None)
+        if args.field == "broadpl":
+            TRUTH["alpha_B"] = 2.5
 
     if args.mode == "check":
         s, lw = comb(**TRUTH); s = np.asarray(s); w = np.exp(np.asarray(lw))
@@ -718,6 +1267,10 @@ def main():
             Ls = [M.GenieMcEtaChieffLikelihood(jnp.asarray(centers[i]), jnp.asarray(sigs[i])) for i in range(n_obs)]
             print(f"REAL catalog: {n_obs} events; diagonal-sigma likelihood")
         logr0 = math.log(n_obs / M.T_OBS / 2)
+        if args.likelihood == "native4d":
+            import native4d_population as _NP
+            _t = args.t_obs or _NP.ZSelection(args.pdet_z_grid).T_obs_years
+            logr0 = math.log(n_obs / _t / 2)
     else:
         s, lw = comb(**TRUTH); s = np.asarray(s)
         dw = np.exp(np.asarray(lw)) * np.asarray(pdet_fn(jnp.asarray(s))); dw = np.clip(dw, 0, None); dw /= dw.sum()
@@ -830,9 +1383,24 @@ def main():
             else:
                 variables["mu_C"] = dist.Uniform(12.0, 45.0)
                 variables["sig_C"] = dist.Uniform(2.0, 15.0)
+    if args.free_kappa:
+        variables["kappa"] = dist.Uniform(args.kappa_min, args.kappa_max)
+        print(f"FREE kappa ~ Uniform({args.kappa_min}, {args.kappa_max})")
+    if args.seed_gauss:
+        for k in ("alpha_A", "m_max_A"):
+            variables.pop(k, None); constants.pop(k, None)
+        variables["mu_A"] = dist.Uniform(args.mu_a_min, args.mu_a_max)
+        variables["sig_A"] = dist.Uniform(args.sig_a_min, args.sig_a_max)
+    if args.field in ("none", "broadpl", "shared"):
+        drop = ["mu_B", "sig_B"] + (["mu_chiB", "sig_chiB", "log_R_B"] if args.field == "none" else [])
+        for k in drop:
+            variables.pop(k, None); constants.pop(k, None)
+        if args.field == "broadpl":
+            variables["alpha_B"] = dist.Uniform(args.field_alpha_min, args.field_alpha_max)
     names = sorted(variables)
     priors = JointDistribution(*[variables[k] for k in names])
     init_strategy = init_to_median
+    init_vals = {}
     if args.init_json:
         import json
         from numpyro.infer import init_to_value
@@ -841,14 +1409,23 @@ def main():
         init_strategy = init_to_value(values=init_vals)
         print(f"INIT at supplied point: {init_vals}")
     kw = dict(init_strategy=init_strategy, max_tree_depth=args.max_tree_depth, target_accept_prob=args.target_accept)
-    model = numpyro_sampled_poisson_likelihood(comb, priors, variables, constants, {k: i for i, k in enumerate(names)}, Ls, pdet_fn, None)
+    T_OBS_RUN = M.T_OBS
+    if args.likelihood == "native4d":
+        if not REAL:
+            raise SystemExit("--likelihood native4d needs --catalog")
+        model, _like = _native4d_model(args, comb, variables, constants, zc, init_vals)
+        T_OBS_RUN = _like.T_obs
+    else:
+        model = numpyro_sampled_poisson_likelihood(comb, priors, variables, constants, {k: i for i, k in enumerate(names)}, Ls, pdet_fn, None)
+    if args.mode in ("map", "grad"):
+        return _map_or_grad(args, model, T_OBS_RUN, variables, init_vals)
     if args.checkpoint_dir:
         import sys
         from gwkokab.inference import run_nuts_with_checkpoints, CheckpointExit
         print(f"CHECKPOINT-SAFE: {args.checkpoint_dir} chunk={args.chunk}"
               + (f" max_wall_s={args.max_wall_s} exit_code={args.checkpoint_exit_code}" if args.max_wall_s else ""))
         try:
-            post = run_nuts_with_checkpoints(model, (jnp.asarray(M.T_OBS),), num_warmup=args.num_warmup,
+            post = run_nuts_with_checkpoints(model, (jnp.asarray(T_OBS_RUN),), num_warmup=args.num_warmup,
                                              num_samples=args.num_samples, key=jax.random.PRNGKey(args.seed),
                                              ckpt_dir=args.checkpoint_dir, chunk=args.chunk, nuts_kwargs=kw,
                                              max_wall_s=args.max_wall_s)
@@ -858,16 +1435,17 @@ def main():
             sys.exit(args.checkpoint_exit_code)
     else:
         mcmc = MCMC(NUTS(model, **kw), num_warmup=args.num_warmup, num_samples=args.num_samples, progress_bar=True)
-        mcmc.run(jax.random.PRNGKey(args.seed), jnp.asarray(M.T_OBS)); post = {k: np.asarray(v) for k, v in mcmc.get_samples().items()}
+        mcmc.run(jax.random.PRNGKey(args.seed), jnp.asarray(T_OBS_RUN)); post = {k: np.asarray(v) for k, v in mcmc.get_samples().items()}
     # re-insert any pinned constant as a constant "posterior" column so downstream
     # readers (figures, vt_calibration) that expect all 9 params still work.
     for k, v in constants.items():
-        post[k] = np.full_like(post["m_max_A"], float(v))
+        post[k] = np.full_like(post[names[0]], float(v))
     print("\nPOWER-LAW two-channel recovery:")
     for k in names:
         tag = "" if (REAL or k not in TRUTH) else f"  [{TRUTH[k]:.3f}]"
         print(f"  {k:9s}: {post[k].mean():7.3f} +/- {post[k].std():.3f}{tag}")
-    print(f"  R_A/R_B = {np.exp(post['log_R_A']-post['log_R_B']).mean():.2f}")
+    if "log_R_B" in post:
+        print(f"  R_A/R_B = {np.exp(post['log_R_A']-post['log_R_B']).mean():.2f}")
     os.makedirs(args.outdir, exist_ok=True)
     cmeta = ({} if args.channel_c == "off" else dict(
         channel_c=args.channel_c, c_mlo=C_MLO, c_mhi=C_MHI, c_alpha=C_ALPHA,
@@ -878,6 +1456,9 @@ def main():
     # seed provenance: pooling several runs for quantiles requires knowing that
     # the chains were INDEPENDENT (distinct seeds), so always record it.
     smeta = dict(seed=int(args.seed))
+    if args.seed_gauss or args.field != "default":
+        smeta.update(seed_gauss=int(args.seed_gauss), field=args.field,
+                     field_mlo=FIELD_MLO, field_mhi=FIELD_MHI)
     gmeta = ({} if not args.kernel_geta else dict(
         kernel_geta=1, geta_form=args.kernel_geta_form, geta_eta0=args.kernel_geta_eta0,
         geta_p=args.kernel_geta_p, geta_w=args.kernel_geta_w,
