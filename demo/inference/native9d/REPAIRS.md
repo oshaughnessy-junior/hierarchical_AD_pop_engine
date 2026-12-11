@@ -51,11 +51,15 @@ most 0.003 for any member. NULL and BB were refitted:
 
 | Quantity | Before | After |
 |---|---|---|
-| kappa, NULL | 1.31 | 1.43 |
-| kappa, BB | 1.35 | 1.43 |
+| kappa, NULL, before L-BFGS | 1.40 | 1.43 |
+| kappa, NULL, after L-BFGS | 1.31 | 1.42 |
+| kappa, BB, before L-BFGS | 1.35 | 1.43 |
 | lnL(BB) - lnL(NULL), mean (key sd) | 42.8 (5.3) | 44.7 (3.2) |
 
-The Laplace width of kappa is 0.42 for both models.
+The Laplace width of kappa is 0.42 for both models, so no shift is significant.
+Every fit stopped at the 20-iteration limit of L-BFGS. The old NULL fit kept the
+point after L-BFGS and the others kept the point before it, so compare kappa at
+the same stage.
 
 ## Does the fit quality limit BB's lead?
 
@@ -76,6 +80,10 @@ The Laplace width of kappa is 0.42 for both models.
   known to fail at zero spin for at least one event. Their column is a
   sensitivity check: the change of the lead over 238 shared events. They use the
   same PE samples, so an error common to both families does not show.
+
+The per-event scatter of the lead times sqrt(259) is 10 to 14, so the lead is
+about two sigma from event-to-event scatter alone. For BMIX one event moves the
+lead by 13 between keys, because a single cascade draw carries its term.
 
 No fit swap lowers the lead by more than 1 nat. The random fit error is 4 to 12, so
 the lead stands at about two to five times that error. A bias shared by all fits
