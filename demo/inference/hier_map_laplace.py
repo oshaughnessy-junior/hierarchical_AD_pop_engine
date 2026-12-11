@@ -67,6 +67,8 @@ KAPPA_INIT = 2.7
 LOG_R_RANGE = None     # (lo, hi) offsets from logr0 for every log_R_* (--log-r-range)
 SPIN9D = False         # --likelihood native9d: component spins, 9D event fits, spin-weighted selection
 SLOPE_B_RANGE, DIPOLE_B_RANGE = (-18.0, 12.0), (-0.999, 0.999)   # CIT run_population9 JOINT_PRIORS (native9d)
+# upper edge of the m_max_A prior (paper/committed: 70). hier_nuts --m-max-cap lowers it.
+M_MAX_HI = 70.0
 
 BSERIES = {
     "NULL": dict(exch=1, geta=False, bmix=False, chc="off"),
@@ -115,7 +117,7 @@ def _model_spec(model, logr0, rw=8.0):
         spinB = {"slope_B": SLOPE_B_RANGE, "dipole_B": DIPOLE_B_RANGE}
     if model in BSERIES:
         sp = BSERIES[model]
-        b.update(m_max_A=(M_MAX_LO, 70.0), mu_B=(5.0, 15.0),
+        b.update(m_max_A=(M_MAX_LO, M_MAX_HI), mu_B=(5.0, 15.0),
                  sig_B=(0.2 if sp["bmix"] else 0.5, 3.0), **spinB, **rB)
         c["alpha_A"] = 0.0
         if sp["bmix"]:
@@ -126,7 +128,7 @@ def _model_spec(model, logr0, rw=8.0):
             b.update(mu_C=(12.0, 45.0), sig_C=(2.0, 15.0))
         return b, c
     if model in ("REF", "REFRC"):
-        b.update(m_max_A=(M_MAX_LO, 70.0), mu_B=(5.0, 15.0), sig_B=(0.2, 3.0),
+        b.update(m_max_A=(M_MAX_LO, M_MAX_HI), mu_B=(5.0, 15.0), sig_B=(0.2, 3.0),
                  f_peakB=(0.01, 0.99), alpha_B=(-4.0, 8.0), **spinB, **rB)
         c["alpha_A"] = 0.0
     else:
@@ -181,7 +183,7 @@ def apply_field_seed(pl):
         setattr(mod, name, orig if FIELD_SEED is None else jax.random.fold_in(orig, 7919 + int(FIELD_SEED)))
 
 
-def configure(pl, model, f_dep, key, prop=None):
+def configure(pl, model, f_dep, key, prop=None, pathw=None):
     import red_team.backup_particle_mc as bpm
     M = pl.M
     apply_field_seed(pl)
@@ -216,12 +218,19 @@ def configure(pl, model, f_dep, key, prop=None):
         if prop is not None:        # exact: every cascade proposal == its target
             pl.PL_PROP_REF = (prop["alpha"], prop["m_max"], prop["spin"])
             pl.AS_C_PROP_EXACT = True
+        if pathw is not None:       # path-weighted channel A (fixed proposal); channel C
+            pl.PL_PROP_REF = None   # (aligned seed, shape pinned) stays exact
+            pl.PL_PATHWEIGHT = dict(pathw)
+            pl.AS_C_PROP_EXACT = True
         return
     if model in ("REF", "REFRC"):
         pl.CHANNEL_B_MIX = True; pl.BMIX_MLO, pl.BMIX_MHI = 5.0, 20.0
         pl.SEED_GAUSS = False; pl.FIELD = "default"
         if model == "REFRC" and prop is not None:
             pl.PL_PROP_REF = (prop["alpha"], prop["m_max"], prop["spin"])
+        if model == "REFRC" and pathw is not None:
+            pl.PL_PROP_REF = None
+            pl.PL_PATHWEIGHT = dict(pathw)
     else:
         pl.CHANNEL_B_MIX = False; pl.SEED_GAUSS = True
         pl.FIELD = {"H0": "none", "H1": "broadpl", "H2": "shared"}[model]
@@ -265,7 +274,7 @@ def injection_selection(args, thin):
     return _INJSEL[key]
 
 
-def build(args, model, key, n_seed, n_b, prop=None, dry=False):
+def build(args, model, key, n_seed, n_b, prop=None, dry=False, pathw=None):
     cat, thin = load_catalog(args)
     if getattr(args, "selection", "grid") == "injections" and thin is None:
         thin = {0: 1.0, 1: 1.0}
@@ -283,10 +292,11 @@ def build(args, model, key, n_seed, n_b, prop=None, dry=False):
         bounds, consts = model_spec(model, logr0)
         return dict(names=sorted(bounds), bounds=bounds, consts=consts, n_obs=n_obs, logr0=logr0)
     pl = load_pl()
-    configure(pl, model, args.f_dep, key, prop)
+    configure(pl, model, args.f_dep, key, prop, pathw)
     M = pl.M
     assert float(M.T_OBS) == 1.0
     if getattr(args, "likelihood", "nal3d") == "native9d":
+        assert pathw is None, "the path-weighted cascade has no 9D spin path"
         import native9d_build as NB
         return NB.build(args, model, pl, M, n_seed, n_b, sys.modules[__name__])
     comb, nA = pl.make_combined_pl(n_seed, n_b)
@@ -485,6 +495,40 @@ def laplace(B, theta, logL):
     return dict(hessian=H.tolist(), negH_eigs=ev.tolist(), negH_pd=pd,
                 lnZ_laplace=lnZ, lnZ_laplace_bdy=lnZ_bdy, railing=rail,
                 laplace_sigma=sig, ln_prior=ln_prior)
+
+
+def pathw_spec(model, prop, kind="defensive", budget_scale=1.5, steps_scale=1.0, spin="reparam"):
+    """fixed mass proposal for the path-weighted cascade (runs/BS_weights/DESIGN.md).
+
+    "tail": 0.95 PL at the reference m_max, 0.03 at m_max + 5, a 0.02 uniform floor.
+    "mild": 0.85 PL at the reference m_max, 0.10 at m_max + 5, a 0.05 uniform floor.
+    "defensive": 0.55 PL at the reference m_max (the MAP's final_proposal), 0.20 at
+    m_max + 7, 0.15 at m_max + 15, and a 0.10 uniform floor on [5, 70]; shadow spin
+    scale = the reference spin. "exact": one component at the reference (proposal
+    equals the target there). "broad": a 1.0 uniform floor on [5, 70]."""
+    if model != "REFRC" and model not in BSERIES:
+        raise SystemExit(f"path-weighted cascade: PL channel-A models only, not {model}")
+    a, m0, s0 = float(prop["alpha"]), float(prop["m_max"]), float(prop["spin"])
+    if kind == "exact":
+        comps, floor = [(1.0, m0)], 0.0
+    elif kind == "tail":
+        comps, floor = [(0.95, m0), (0.03, min(m0 + 5.0, 70.0))], 0.02
+    elif kind == "mild":
+        comps, floor = [(0.85, m0), (0.10, min(m0 + 5.0, 70.0))], 0.05
+    elif kind == "defensive":
+        comps, floor = [(0.55, m0), (0.20, min(m0 + 7.0, 70.0)), (0.15, min(m0 + 15.0, 70.0))], 0.10
+    elif kind == "broad":
+        comps, floor = [], 1.0
+    else:
+        raise SystemExit(f"unknown path proposal {kind!r}")
+    if spin == "reparam":
+        sis = None
+    elif spin == "is":   # fixed spin mixture: 0.6 TN(0, s0), 0.3 TN(0, 2 s0), 0.1 U[0, 1]
+        sis = dict(comps=[(0.6, s0), (0.3, min(2.0 * s0, 1.0))], floor=0.1)
+    else:
+        raise SystemExit(f"unknown path spin mode {spin!r}")
+    return dict(kind=kind, comps=comps, floor=floor, alpha=a, spin0=s0, budget_scale=float(budget_scale),
+                steps_scale=float(steps_scale), spin_is=sis)
 
 
 def prop_ref_from(model, th):
