@@ -407,6 +407,21 @@ def _record_neff(x):
     NEFF_TRACE.append(float(x))
 
 
+def hoist(f):
+    """jit(f) with the arrays f captures passed as arguments. jit embeds captured arrays as XLA constants:
+    for a native9d build (0.6 GB of tables) that costs several copies per function and minutes of folding."""
+    st = {}
+
+    def g(*args):
+        if not st:
+            cj, sh = jax.make_jaxpr(f, return_shape=True)(*args)
+            tree = jax.tree_util.tree_structure(sh)
+            st["c"] = cj.consts
+            st["f"] = jax.jit(lambda c, *a: jax.tree_util.tree_unflatten(tree, jax.core.eval_jaxpr(cj.jaxpr, c, *a)))
+        return st["f"](st["c"], *args)
+    return g
+
+
 def to_z(theta, lo, hi):
     u = np.clip((theta - lo) / (hi - lo), 1e-6, 1 - 1e-6)
     return np.log(u) - np.log1p(-u)
@@ -436,8 +451,8 @@ def save_state(path, **kw):
 def laplace(B, theta, logL):
     names, bounds = B["names"], B["bounds"]
     d = len(names)
-    g = jax.jit(jax.grad(lambda t: B["parts"](t)[0]))
-    hv = jax.jit(lambda t, v: jax.jvp(g, (t,), (v,))[1])
+    g = jax.grad(lambda t: B["parts"](t)[0])
+    hv = hoist(lambda t, v: jax.jvp(g, (t,), (v,))[1])
     H = np.zeros((d, d))
     th = jnp.asarray(theta)
     for i in range(d):
@@ -546,8 +561,8 @@ def run_fit(args):
 
     def mk(prop):
         B = build(args, args.model, args.key, args.n_seed, args.n_b, prop)
-        return (B, jax.jit(jax.value_and_grad(B["parts"], has_aux=True)),
-                jax.jit(jax.value_and_grad(B["prof"], has_aux=True)))
+        return (B, hoist(jax.value_and_grad(B["parts"], has_aux=True)),
+                hoist(jax.value_and_grad(B["prof"], has_aux=True)))
 
     # names / bounds / init (proposal-independent)
     B0 = build(args, args.model, args.key, args.n_seed, args.n_b, None, dry=True)
@@ -570,8 +585,10 @@ def run_fit(args):
                    best_L=bl, prop=json.dumps(prop), phase=phase, names=np.array(names))
 
     trail = []
+    B = vg = vgp = None
     while stage < len(plan):
         nst, lr0, lr1 = plan[stage]
+        B = vg = vgp = None; jax.clear_caches()     # free the previous build (and its compiled constants) first
         B, vg, vgp = mk(prop)
         log(f"stage {stage}: proposal {prop}; Adam {nst} steps lr {lr0}->{lr1} (nA={B['nA']}, "
             f"build+{time.time()-t0:.0f}s)")
@@ -589,6 +606,7 @@ def run_fit(args):
         save(stage, 0, z, None, prop)
 
     # ---------------- L-BFGS-B polish (full lnL, theta, current proposal) -------
+    B = vg = vgp = None; jax.clear_caches()
     B, vg, vgp = mk(prop)
     from scipy.optimize import minimize
     cache = {}
@@ -628,6 +646,7 @@ def run_fit(args):
     # rc models: score the polished point AND the pre-polish point, each on its
     # own recentred proposal (same key), and keep the better one.
     if rc:
+        B = vg = vgp = None
         cands = []
         for lab, th in (("lbfgs", theta_map), ("pre-lbfgs", x0)):
             pr = prop_ref_from(args.model, dict(zip(names, th)))
@@ -682,7 +701,7 @@ def run_reeval(args):
         t0 = time.time()
         B = build(args, r["model"], k, args.n_seed, args.n_b, r.get("final_proposal"))
         th = jnp.asarray([r["theta_map"][n] for n in B["names"]])
-        L, (mu, muA) = jax.jit(B["parts"])(th)
+        L, (mu, muA) = hoist(B["parts"])(th)
         ev = dict(key=k, lnL=float(L), mu=float(mu), mu_A=float(muA))
         if B.get("sel_diag") is not None and getattr(args, "selection", "grid") == "injections":
             ev["selection"] = B["sel_diag"](th)
@@ -729,7 +748,7 @@ def run_smoke(args):
     B = build(args, args.model, args.key, args.n_seed, args.n_b, prop)
     print(f"build {time.time()-t0:.1f}s nA={B['nA']} names={B['names']} proposal={prop}", flush=True)
     th = jnp.asarray([init[k] for k in B["names"]])
-    f = jax.jit(B["parts"]); vg = jax.jit(jax.value_and_grad(B["parts"], has_aux=True))
+    f = jax.jit(B["parts"]); vg = hoist(jax.value_and_grad(B["parts"], has_aux=True))
     for lab, fn in (("forward", f), ("value+grad", vg)):
         t1 = time.time(); r = fn(th); jax.block_until_ready(r)
         t2 = time.time(); r = fn(th); jax.block_until_ready(r)
@@ -779,6 +798,7 @@ def main():
     p.add_argument("--native9d-pool", type=int, default=1, help="independent cascade realisations pooled per evaluation")
     p.add_argument("--native9d-rb-natal", action="store_true", help="with --native9d-orient: also integrate first-generation magnitudes over the natal law (exact at proposal = theta)")
     p.add_argument("--native9d-jitter", type=float, default=0.0, help="with --native9d-orient: ln-mass kernel width for the listed events")
+    p.add_argument("--native9d-cut", type=float, default=0.0, help="skip the tree tilt at nodes this many nats below the event's largest smooth term (0: evaluate everywhere)")
     p.add_argument("--native9d-workers", type=int, default=8, help="processes for the per-build z integrals")
     p.add_argument("--kappa", type=float, default=2.7, help="native4d: fixed redshift-evolution index "
                    "(with --free-kappa: the starting value)")
@@ -810,6 +830,8 @@ def main():
     FREE_KAPPA = args.free_kappa; KAPPA_INIT = float(args.kappa)
     global SPIN9D
     SPIN9D = args.likelihood == "native9d"
+    if args.native9d_cut:
+        os.environ["NATIVE9D_CUT"] = str(args.native9d_cut)
     global FIELD_SEED
     FIELD_SEED = args.field_seed
     global LOG_R_RANGE

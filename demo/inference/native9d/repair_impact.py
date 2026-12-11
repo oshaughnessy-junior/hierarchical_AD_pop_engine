@@ -7,11 +7,29 @@
 old and repaired tables (the window of a replaced fit is its own). mu does not depend on the tables.
 With --save-draws the per-draw cascade terms of the old tables are kept for the spin-coverage study.
 """
-import argparse, json, math, multiprocessing as mp, os, sys, time
+import argparse, json, math, multiprocessing as mp, os, pickle, sys, time
 HERE = os.path.dirname(os.path.realpath(__file__)); sys.path.insert(0, os.path.dirname(HERE))
 import numpy as np
 
 _W = {}
+CUT = 30.0       # nats below the event's largest smooth term at which a node is dropped before the tilt is evaluated
+
+
+def _smooth():
+    import jax
+    import native9d_likelihood as N9
+    return _W.setdefault("smooth", jax.jit(N9.log_smooth))
+
+
+def _eval(f, pts, Pj, safe, chunk):
+    import jax.numpy as jnp
+    ll = np.empty(len(pts))
+    for s in range(0, len(pts), chunk):
+        b = pts[s:s + chunk]; n = len(b)
+        if n < chunk:
+            b = np.concatenate([b, np.tile(safe, (chunk - n, 1))])
+        ll[s:s + n] = np.asarray(f(jnp.asarray(b), Pj))[:n]
+    return ll
 
 
 def _init(paths):
@@ -49,12 +67,14 @@ def _event(task):
             ll = ll0 + np.interp(dl, Q["g_ldl"], Q["g_lp"]) - np.interp(dl, P["g_ldl"], P["g_lp"])
             Md = (rows[J[jj], 0] + rows[J[jj], 1]) * (1 + zz); ll = np.where((Md >= P["mlo"][3]) & (Md <= P["mhi"][3]), ll, -np.inf)
         else:
-            pts = np.concatenate([x[J[jj]], zz[:, None]], 1); ll = np.empty(len(pts))
-            for s in range(0, len(pts), chunk):
-                b = pts[s:s + chunk]; n = len(b)
-                if n < chunk:
-                    b = np.concatenate([b, np.tile(P["x_safe"], (chunk - n, 1))])
-                ll[s:s + n] = np.asarray(f(jnp.asarray(b), Pj))[:n]
+            pts = np.concatenate([x[J[jj]], zz[:, None]], 1)
+            if "cart" in P:                       # smooth tilts of these fits are not bounded: evaluate everywhere
+                ll = _eval(f, pts, Pj, P["x_safe"], chunk)
+            else:
+                pre = (_eval(_smooth(), pts, Pj, P["x_safe"], chunk) + lwt[kk] + tt[kk] - np.log(mc[J[jj]]) + lw[J[jj]]
+                       + np.asarray(NP9.log_pz(jnp.asarray(zz), kappa, lnorm)))
+                hot = np.flatnonzero(pre > pre.max() - CUT); ll = np.full(len(pts), -np.inf)
+                ll[hot] = _eval(f, pts[hot], Pj, P["x_safe"], chunk)
             if base0 is None:
                 base0 = (P, (lo, hi), ll, J)
         a = lwt[kk] + tt[kk] - np.log(mc[J[jj]]) + np.asarray(NP9.log_pz(jnp.asarray(zz), kappa, lnorm)) + ll + lw[J[jj]] - math.log(nv)
@@ -123,7 +143,7 @@ def main():
     out = dict(fitdir=a.fitdir, n_seed=a.n_seed, names=names, tags=["old"] + [n[0] for n in new], changed={new[t - 1][0]: [names[i] for i in v] for t, v in chg.items()}, keys={})
     TT = {}
     os.environ["XLA_FLAGS"] = "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
-    with mp.get_context("spawn").Pool(a.workers, initializer=_init, initargs=(paths,)) as pool:
+    with mp.get_context("spawn").Pool(a.workers, initializer=_init, initargs=(paths,), maxtasksperchild=12) as pool:
         for key in a.keys:
             t0 = time.time(); r, B, th, kap, rows, lw = build_model(H, a.fitdir, key, a.n_seed, *a.old)
             V = grp = None
@@ -134,7 +154,19 @@ def main():
                 w = [0] + [t for t in chg if i in chg[t]]
                 tasks.append((i, w, V, lw[grp], kap, 32, 8192, grp, a.orient, bool(a.save_draws)) if i in orient and V is not None
                              else (i, w, rows, lw, kap, 32, 8192, None, 1, bool(a.save_draws)))
-            res = dict(pool.imap_unordered(_event, tasks, chunksize=1))
+            part = a.out + ".k%d.part" % key; res = {}          # finished events, so a stopped run resumes
+            if os.path.exists(part):
+                with open(part, "rb") as fh:
+                    try:
+                        while True:
+                            i, o = pickle.load(fh); res[i] = o
+                    except (EOFError, pickle.UnpicklingError):
+                        pass
+            with open(part, "wb") as fh:
+                for i, o in res.items():
+                    pickle.dump((i, o), fh)
+                for i, o in pool.imap_unordered(_event, [t for t in tasks if t[0] not in res], chunksize=1):
+                    res[i] = o; pickle.dump((i, o), fh); fh.flush()
             pl = B["pl"]; mix = bool(pl.CHANNEL_B_MIX); T = len(tabs); K = {}
             for t in range(T):
                 if t and t not in TT:
@@ -152,10 +184,10 @@ def main():
             out["keys"][str(key)] = K
             if a.save_draws:
                 np.savez(a.save_draws + "_k%d.npz" % key, rows=rows, lw=lw, V=V if V is not None else np.zeros((0, 12)), orient=np.array(sorted(orient)),
-                         **{"j%d" % i: res[i][0][2][0] for i in ev if res[i][0][2] is not None}, **{"l%d" % i: res[i][0][2][1] for i in ev if res[i][0][2] is not None})
+                         **{"%s%d_%d" % (c, t, i): res[i][t][2][n] for i in ev for t in res[i] if res[i][t][2] is not None for n, c in enumerate("jl")})
             s = {g: float(np.nansum(np.array(K[g]["total"]) - np.array(K["old"]["total"]))) for g in out["tags"]}
             print(os.path.basename(a.fitdir), "key", key, "sum old %.3f" % np.nansum(K["old"]["total"]), "change", {k: round(v, 3) for k, v in s.items()}, "%.0fs" % (time.time() - t0), flush=True)
-            json.dump(out, open(a.out, "w"))
+            json.dump(out, open(a.out, "w")); os.remove(part)
 
 
 if __name__ == "__main__":

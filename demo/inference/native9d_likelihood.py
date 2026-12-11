@@ -485,6 +485,13 @@ def log_likelihood_unmasked(x, P, dc=None):
     return out.reshape(shape)
 
 
+def log_smooth(x, P):
+    """log L of a native (tree-tilted) fit without its tree, histogram and spline tilts, -inf off support.
+    The tilts are a few nats; callers use this to skip the tree evaluation at negligible points."""
+    good = support_mask(x, P); x = jnp.where(good[..., None], x, P["x_safe"]); y = chart(x, P)
+    return jnp.where(good, latent_logpdf(y, P) + log_jacobian(x, y, P) - P["log_norm"] - log_native_prior(x, P), -jnp.inf)
+
+
 def log_likelihood(x, P, dc=None):
     """x (..., 9) physical rows in COORDS order; -inf off support. Safe under grad."""
     if "cart" in P:                                 # replaced fit in the Cartesian-spin family
