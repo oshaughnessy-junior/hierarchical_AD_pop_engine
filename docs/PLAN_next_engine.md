@@ -58,7 +58,8 @@ light-cone layer reweights that bank:
 Here `E` is the number of environments and `psi` is the number forming per comoving
 volume and source-frame time. `z_f` is the redshift one merger age before `z`. `p`
 is the model for environment properties and `q` is the density the bank was drawn
-from. For a deterministic grid, quadrature weights replace `1/(E q)`.
+from, both per unit natural log of each property. On a deterministic grid,
+`1/(E q)` is the cell size.
 
 Changing `p`, `psi`, cosmology or selection reuses the bank and stays
 differentiable. Changing natal masses, spins or kernels needs a new solve, unless
@@ -121,4 +122,19 @@ Milestones 1 and 4 can proceed together. Milestone 5 needs 2, 3 and 4.
 
 The timings are from November 2026 fits with the current engine. Banks use synthetic
 environments and carry no event data, so they can run on shared pools. Event tables
-stay on machines cleared for them. Run sizes wait for the milestone 2 timings.
+stay on machines cleared for them. Grid-solver run sizes wait for the milestone 2
+timings.
+
+Bank sizes below come from the light-cone reference solver. The first row is measured
+on four CPU cores. The others are extrapolated.
+
+| Bank | Environments | Mergers | Cost | Size |
+|---|---|---|---|---|
+| Test | 30,000 | 1.7 million | 18 s | 75 MB |
+| One population model | 300,000 | 17 million | 3 to 5 min | 0.75 GB |
+| 500 population models | 300,000 each | 17 million each | 150 core hours | 400 GB before thinning |
+
+Mergers above 60 solar masses set the size. The test bank has 22,000 effective
+environments for the total local rate but only 93 for that tail. The reference solver
+has no exchange interactions and its cluster scalings are not calibrated. The
+500-model grid waits for both.
