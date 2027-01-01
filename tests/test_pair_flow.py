@@ -339,3 +339,85 @@ def test_dormant_environment(depletion):
     np.testing.assert_allclose(report.n_left, env.n_bh)
     assert not report.max_capped.any()
     assert np.any(np.asarray(a.m1) % 1 != 0)
+
+
+def _with(env, **extras):
+    return dataclasses.replace(env, extras={k: v * jnp.ones(env.size) for k, v in extras.items()})
+
+
+def test_unmerged_losses_at_a_fixed_event_rate():
+    """With every remnant kept each encounter removes one black hole, so N decays as exp(-rt)."""
+    env = _with(_env(np.full(32, 1e3)), loss_per_merger=3.0, event_rate=0.4)
+    solver = PairFlowSolver(t_max=8.0, recoil="none")
+    atoms, report = solver.solve_with_report(THETA, env, KEY)
+    w = np.exp(atoms.log_w)
+    for t in (1.0, 3.0, 8.0):
+        merged = np.where(atoms.age < t, w, 0.0).sum(1).mean()
+        assert merged == pytest.approx(50 * (1 - np.exp(-0.4 * t)), rel=0.01)
+    left = np.exp(-0.4 * 8)
+    assert float(report.n_left.mean()) == pytest.approx(200 * left, rel=0.02)
+    assert float(report.depletion.max()) == pytest.approx(1 - left, abs=2e-3)
+
+
+def test_mergers_outside_leave_no_remnants():
+    env = _env(np.full(4, 1e3))
+    atoms = PairFlowSolver(recoil="none").solve(THETA, _with(env, inside=0.0), KEY)
+    used = np.isfinite(atoms.log_w)
+    assert used.any() and np.all(atoms.gen1[used] == 1) and np.all(atoms.gen2[used] == 1)
+    # Values that mean "no losses" change nothing.
+    plain = PairFlowSolver().solve(THETA, env, KEY)
+    off = _with(env, loss_per_merger=0.0, inside=1.0)
+    same = PairFlowSolver().solve(THETA, off, KEY)
+    np.testing.assert_allclose(same.log_w, plain.log_w, rtol=1e-9)
+    with pytest.raises(NotImplementedError, match="inside"):
+        PairFlowSolver(depletion=0.5).solve(THETA, _with(env, inside=0.5), KEY)
+
+
+def test_star_cluster_with_steep_pairing_matches_exact_solver():
+    """Losses fitted to cluster models at 100 km/s, with the pairing ``(m1 + m2)^7 q^2``.
+
+    The reference is the clocked solver of the light-cone layer, 600 runs with 1000
+    particles: mergers, of generation 2, and above 60 solar masses, per 1000 black holes.
+    """
+    theta = dict(
+        alpha=0.6, m_min=5.0, m_max=40.5, chi_loc=0.0, chi_scale=1e3, kernel_a=7.0, kernel_b=2.0
+    )
+    env = _with(
+        _env(np.full(128, 100.01320), n_bh=1287.170), t_expand=1.3275227,
+        inside=0.4952671, loss_per_merger=6.1124758, event_rate=0.8335270,
+    )
+    solver = PairFlowSolver(log_natal_mass=powerlaw_natal, orientation=ISO, mass_bins=16)
+    a, report = jax.jit(solver.solve_with_report)(theta, env, KEY)
+    assert float(report.max_capped.max()) < 0.05
+    w, gen = np.exp(a.log_w) / 1.287170, np.maximum(a.gen1, a.gen2)
+    parts = np.stack([(w * c).sum(1) for c in (gen > 0, gen == 2, a.m1 > 60)], 1)
+    want, err = np.array([[117.65, 1.545, 0.698], [0.353, 0.048, 0.034]])
+    err = np.hypot(err, parts.std(0) / np.sqrt(128))
+    assert np.all(np.abs(parts.mean(0) - want) < 4 * err)
+
+
+def test_partners_by_mass_bin_change_no_average():
+    """A kernel with a hard edge, which the bin centres get wrong, still gives the same flow."""
+
+    def pairing(theta, big, small):
+        return jnp.where(big > 25.0, 1.0, 0.05) * (small / big) ** 2
+
+    env, parts = _env(np.full(256, 1e3), rate=3e-3), []
+    for bins in (0, 16):
+        solver = PairFlowSolver(t_max=5.0, pairing=pairing, orientation=ISO, mass_bins=bins)
+        a = jax.jit(solver.solve)(THETA, env, KEY)
+        w, gen = np.exp(a.log_w), np.maximum(a.gen1, a.gen2)
+        parts.append(np.stack([(w * c).sum(1) for c in (gen > 0, gen >= 2, a.m1 > 60)], 1))
+    a, b = parts
+    err = np.hypot(a.std(0), b.std(0)) / 16
+    assert np.all(np.abs(a.mean(0) - b.mean(0)) < 4 * err + 0.01 * a.mean(0))
+
+
+def test_fixed_event_rate_without_eligible_pairs():
+    env = _with(_env(100.), event_rate=0.4)
+    solver = PairFlowSolver(n_seed=32, n_steps=4, births=4, mass_bins=4,
+                            pairing=lambda theta, big, small: jnp.zeros_like(big))
+    atoms, report = solver.solve_with_report(THETA, env, KEY)
+    check_atoms(atoms, env)
+    np.testing.assert_allclose(report.n_left, env.n_bh)
+    assert np.all(np.isneginf(atoms.log_w))
