@@ -9,7 +9,10 @@ import pytest
 
 jax.config.update("jax_enable_x64", True)
 
-from hierarchical_ad_pop_engine.cascade.pair_flow import PairFlowSolver, _react  # noqa: E402
+from hierarchical_ad_pop_engine.cascade.pair_flow import (  # noqa: E402
+    PairFlowSolver,
+    powerlaw_natal,
+)
 from hierarchical_ad_pop_engine.cascade.settings import CascadeSettings  # noqa: E402
 from hierarchical_ad_pop_engine.contracts import (  # noqa: E402
     EnvBatch,
@@ -17,7 +20,7 @@ from hierarchical_ad_pop_engine.contracts import (  # noqa: E402
     check_atoms,
 )
 from hierarchical_ad_pop_engine.remnants.spin import chi_rem  # noqa: E402
-from hierarchical_ad_pop_engine.spin_orientation import Isotropic  # noqa: E402
+from hierarchical_ad_pop_engine.spin_orientation import Fisher, Isotropic  # noqa: E402
 
 THETA = {
     k: jnp.asarray(v)
@@ -27,6 +30,7 @@ THETA = {
     ).items()
 }
 ISO = Isotropic.default()
+REF_HEAVY = np.array([[144.563, 36.384, 21.409, 5.886], [0.171, 0.104, 0.129, 0.079]])
 KEY = jax.random.PRNGKey(0)
 
 
@@ -36,28 +40,17 @@ def _env(v_esc, n_bh=200.0, rate=1e-3):
     return EnvBatch(v_esc=v, n_bh=n_bh * one, log_rate_const=jnp.log(rate) * one, log_q=0 * one)
 
 
-def test_two_slot_reaction():
-    o1, o2, c = 0.9, 0.4, 1.7
-    dt, a, b = c / 20000, o1, o2
-    for _ in range(20000):
-        d = a * b * dt
-        a, b = a - d, b - d
-    assert float(_react(o1, o2, c)) == pytest.approx(o1 - a, rel=1e-4)
-    assert float(_react(0.5, 0.5, c)) == pytest.approx(0.25 * c / (1 + 0.5 * c), rel=1e-12)
-    assert float(_react(o1, o2, 1e9)) == pytest.approx(o2, rel=1e-9)
-
-
 @pytest.mark.parametrize("recoil, v_esc, lost", [("none", 1.0, 1.0), ("published", 1e-9, 2.0)])
 def test_flat_kernel_matches_smoluchowski(recoil, v_esc, lost):
     """``dn/dt = -lost/2 * Gamma n^2`` with every remnant kept (1) or ejected (2)."""
     theta = THETA | {"kernel_b": jnp.asarray(0.0)}
-    # The error in the count falls with births / n_seed.
-    solver = PairFlowSolver(t_max=10.0, recoil=recoil, births=8, n_steps=256)
+    solver = PairFlowSolver(t_max=10.0, recoil=recoil)
     env = _env(np.full(32, v_esc))
     atoms, report = jax.jit(solver.solve_with_report)(theta, env, KEY)
     check_atoms(atoms, env)
+    assert float(report.max_capped.max()) < 0.01
     exact = 200.0 / (1 + lost * 200 * 1e-3 * 10 / 2)
-    assert float(report.n_left.mean()) == pytest.approx(exact, rel=0.01)
+    assert float(report.n_left.mean()) == pytest.approx(exact, rel=0.005)
     w = jnp.exp(atoms.log_w)
     assert float(w.sum(1).mean()) == pytest.approx((200 - exact) / lost, rel=0.02)
     early = jnp.where(atoms.age < 3.0, w, 0.0).sum(1).mean()
@@ -97,7 +90,9 @@ def test_matches_direct_simulation():
 
 
 def test_gradients_match_finite_differences():
-    solver = PairFlowSolver(t_max=5.0, n_seed=128, births=8, n_steps=24, orientation=ISO)
+    solver = PairFlowSolver(
+        t_max=5.0, n_seed=128, births=8, n_steps=24, orientation=ISO, follow_flow=False
+    )
 
     def f(x):
         theta = THETA | {"mu": x[0], "kernel_b": x[1], "kernel_a": x[2]}
@@ -225,3 +220,110 @@ def test_heavier_hole_comes_first_in_the_remnant_fits():
     spin = solver._remnant(40 * one, 10 * one, 0.9 * one, 0.1 * one, None, 1e3)[1]
     assert float(spin[0]) == pytest.approx(float(chi_rem(40.0, 10.0, 0.9, 0.1)), abs=1e-6)
     assert abs(float(spin[0]) - float(chi_rem(10.0, 40.0, 0.1, 0.9))) > 0.05
+
+
+def test_kernel_that_favors_heavy_holes():
+    """A kernel ``M q^2`` with remnants kept, where runaway growth is hard to follow.
+
+    The reference is the exact stochastic solver of the light-cone layer, with 250 black
+    holes in each of 1000 environments: mergers, then those of generation 2, of
+    generation 3 or later, and above 60 solar masses.
+    """
+    ref, ref_err = REF_HEAVY
+    theta = dict(
+        alpha=2.3, m_min=5.0, m_max=45.0, chi_loc=0.0, chi_scale=1e3, kernel_a=1.0, kernel_b=2.0
+    )
+    solver = PairFlowSolver(
+        log_natal_mass=powerlaw_natal, t_max=10.0, orientation=ISO, radiated_mass="legacy"
+    )
+    env = _env(np.full(384, 1e3), n_bh=250.0, rate=2e-4)
+    atoms = jax.jit(solver.solve)(theta, env, KEY)
+    w, gen = np.exp(atoms.log_w), np.maximum(atoms.gen1, atoms.gen2)
+    parts = np.stack([(w * c).sum(1) for c in (gen > 0, gen == 2, gen >= 3, atoms.m1 > 60)], 1)
+    err = np.hypot(parts.std(0) / np.sqrt(384), ref_err)
+    assert np.all(np.abs(parts.mean(0) - ref) < 3.5 * err)
+
+
+def test_gradient_of_weighted_draws_is_right_on_average():
+    """Both ways of drawing pairs estimate the same gradient."""
+
+    def grads(follow_flow):
+        solver = PairFlowSolver(
+            t_max=5.0, n_seed=256, n_steps=32, orientation=ISO, follow_flow=follow_flow
+        )
+
+        def f(x, key):
+            theta = THETA | {"mu": x[0], "kernel_b": x[1], "kernel_a": x[2]}
+            a = solver.solve(theta, _env(400.0), key)
+            return jnp.sum(jnp.exp(a.log_w) * jax.nn.sigmoid((a.m1 - 30.0) / 5) * a.gen1)
+
+        x = jnp.asarray([20.0, 2.0, 0.1])
+        g = jax.jit(jax.vmap(jax.grad(f), (None, 0)))(x, jax.random.split(KEY, 256))
+        return g.mean(0), g.std(0) / 16
+
+    (a, da), (b, db) = grads(True), grads(False)
+    assert np.all(np.abs(a) > 10 * da)
+    assert np.all(np.abs(a - b) < 4 * np.hypot(da, db))
+
+
+# Fractions of mergers above 60 solar masses, of generation 2, 3 and 4 or later, and with
+# q < 0.5, from an independent simulation that merges whole black holes (16 to 20 runs of
+# 8000), with the superkick fit of arXiv:1201.1923.
+EXACT = {
+    (1e3, 0.45): [[0.0014, 0.2583, 0.0532, 0.0085, 0.1635], [1e-4, 9e-4, 7e-4, 2e-4, 1.2e-3]],
+    (1e3, 0.95): [[0.0633, 0.2775, 0.1382, 0.1447, 0.2536], [6e-4, 7e-4, 5e-4, 8e-4, 1.1e-3]],
+    (None, 0.45): [[0.002, 0.2559, 0.0778, 0.019, 0.1797], [2e-4, 8e-4, 9e-4, 6e-4, 2.2e-3]],
+    (None, 0.95): [[0.1345, 0.2289, 0.1439, 0.2461, 0.282], [5e-4, 4e-4, 4e-4, 6e-4, 1.2e-3]],
+}
+
+
+@pytest.mark.parametrize("v_esc", [1e3, None])
+def test_depletion_target_matches_independent_simulation(v_esc):
+    """One run to 0.95 gives every shallower depletion. Uses a user-supplied pairing law."""
+
+    def log_natal(theta, m):
+        low = jnp.log(0.95 / 1.5) - 0.5 * ((m - 9.0) / 1.5) ** 2
+        return jnp.logaddexp(low, jnp.log(0.05 / 4.0) - 0.5 * ((m - 33.0) / 4.0) ** 2)
+
+    solver = PairFlowSolver(
+        log_natal_mass=log_natal, depletion=0.95, orientation=ISO,
+        recoil="published" if v_esc else "none",
+        pairing=lambda theta, big, small: (4 * big * small / (big + small) ** 2) ** 2,
+    )
+    theta = dict(m_min=5.0, m_max=45.0, chi_loc=0.0, chi_scale=0.15)
+    env = _env(np.full(64, v_esc or 1.0))
+    a, report = jax.jit(solver.solve_with_report)(theta, env, KEY)
+    np.testing.assert_allclose(report.n_left, 0.05 * 200, rtol=2e-3)
+    gen = np.maximum(a.gen1, a.gen2)
+    for depth in (0.45, 0.95):
+        w = np.exp(a.log_w) * (report.depletion <= depth)
+        cuts = (a.m1 > 60, gen == 2, gen == 3, gen >= 4, a.m2 < 0.5 * a.m1)
+        parts = np.stack([(w * c).sum(1) / w.sum(1) for c in cuts], 1)
+        want, err = np.array(EXACT[v_esc, depth])
+        err = np.hypot(err, parts.std(0) / 8)
+        assert np.all(np.abs(parts.mean(0) - want) < 4 * err + 0.02 * want)
+
+
+def test_pairing_function_and_kernel_settings():
+    solver = PairFlowSolver(n_seed=128, n_steps=16, t_max=5.0)
+    step = dataclasses.replace(solver, pairing=lambda theta, big, small: 1.0 * (big < 20.0))
+    atoms = step.solve(THETA, _env(1e3), KEY)
+    used = np.isfinite(atoms.log_w)
+    assert used.any() and np.all(atoms.m1[used] < 20.0)
+    # The g(eta) kernel of the settings, written out as a pairing function.
+    lor = CascadeSettings(kernel_geta_on=True, kernel_geta_form="lor", kernel_geta_eta0=0.23)
+
+    def same(theta, big, small):
+        return 1 / (1 + ((big * small / (big + small) ** 2 - 0.23) / 0.03) ** 2)
+
+    a = dataclasses.replace(solver, settings=lor).solve(THETA, _env(1e3), KEY)
+    b = dataclasses.replace(solver, pairing=same).solve(THETA, _env(1e3), KEY)
+    np.testing.assert_allclose(a.log_w, b.log_w, rtol=1e-9)
+
+
+def test_fisher_tilts():
+    solver = PairFlowSolver(n_seed=128, orientation=Fisher.default(3.0))
+    atoms = solver.solve(THETA, _env(np.full(8, 1e3)), KEY)
+    expected = 1 / np.tanh(3.0) - 1 / 3.0
+    assert float(atoms.cos_tilt1.mean()) == pytest.approx(expected, abs=0.02)
+    assert float(atoms.cos_tilt2.mean()) == pytest.approx(expected, abs=0.02)

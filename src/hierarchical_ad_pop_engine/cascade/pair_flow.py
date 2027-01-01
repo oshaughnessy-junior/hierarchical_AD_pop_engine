@@ -6,25 +6,23 @@ with ``o_i = 1`` for the first generation, and the mean-field equations are
 .. math::  \dot o_i = -\sum_j k_{ij}\, o_i o_j, \qquad
            k_{ij} = \Gamma\, K(m_i, m_j)\, n_{\rm bh}/n_{\rm seed} .
 
-Each step is a random-batch step: the slots in use are paired at random, and every pair
-reacts alone for the step with its rate multiplied by ``N - 1``, so that the expected
-flow is the full sum. The two-body reaction is solved exactly, which keeps occupancies
-positive at any step size.
+In each step every slot meets a few random partners, and each pair tried moves ``k_ij o_i
+o_j`` divided by its chance of being tried, so the expected flow is the full sum. Solving
+each pair exactly instead would bias the flow low: the exact solution saturates, most of
+all for heavy holes with large rates. Flows are cut only where a slot would go negative;
+:class:`CascadeReport` gives the fraction lost. Two corrections make the step second order:
+the pool shrinks while the step runs, and remnants react for the half step they missed.
 
-Two errors set the defaults. Late generations come out too rare if ``births * n_steps`` is
-below about three times ``n_seed``, or if the steps are long: with 60% of the pool merged,
-generation 3 or later agrees with a direct simulation within its 1.5% error. The pool
-empties slightly too slowly in proportion to ``births / n_seed``, because more slots hold
-little: up to 1.3% too many black holes are left at the defaults. To converge, raise
-``n_steps`` at fixed ``births``, or ``n_seed`` and ``n_steps`` together.
+Following the remnant of every pair would fill the memory with small occupancies, so
+``births`` pairs are kept in each step, with weights that leave the expected flow
+unchanged. The same pairs become the merger atoms.
 
-Following the remnant of every pair would fill the memory with small occupancies. A
-uniformly random subset of ``births`` pairs is kept in each step, with weights scaled up
-to compensate, which leaves the expected flow of the step unchanged. The same subset
-becomes the merger atoms.
-
-The random numbers do not depend on ``theta`` or the environment, so for a fixed key the
-atoms are continuous functions of both. Gradients are the derivatives of that function.
+By default partners are drawn by occupancy and births by flow. For a fixed key the atoms
+then jump slightly as ``theta`` changes, and the gradient is right on average, not for one
+key. ``follow_flow=False`` draws both uniformly. The random numbers then do not depend on
+``theta`` or the environment, and the gradient is the derivative of the function computed,
+but the scatter is up to five times larger and the cascade fails beyond a depletion of
+about 0.85 without ejection, where few slots still hold anything.
 """
 
 from __future__ import annotations
@@ -62,8 +60,13 @@ class CascadeReport(NamedTuple):
 
     #: Black holes left at ``t_max``.
     n_left: Array
-    #: Largest fraction of the pool consumed in one step. Raise ``n_steps`` if large.
-    max_step: Array
+    #: Largest fraction of a step's mergers dropped to keep occupancies positive. Raise
+    #: ``n_steps`` or ``partners`` if it is not small.
+    max_capped: Array
+    #: For every atom, the fraction of the pool used up when it merges: one black hole per
+    #: kept remnant and two per ejected one. One run to a large depletion therefore also
+    #: gives every shallower one.
+    depletion: Array
 
 
 def _draw(log_pdf: Array, grid: Array, u: Array) -> Array:
@@ -77,21 +80,12 @@ def _draw(log_pdf: Array, grid: Array, u: Array) -> Array:
     return grid[i] + (grid[i + 1] - grid[i]) * frac
 
 
-def _react(o1: Array, o2: Array, c: Array) -> Array:
-    """Amount consumed when ``o1' = o2' = -o1 o2`` runs from the given start for time ``c``."""
-    big, small = jnp.maximum(o1, o2), jnp.minimum(o1, o2)
-    x = (big - small) * c
-    safe = jnp.where(x > 1e-8, x, 1.0)
-    cf = c * jnp.where(x > 1e-8, -jnp.expm1(-safe) / safe, 1.0)
-    return big * small * cf / (1 + small * cf)
-
-
 class PairFlowSolver(eqx.Module):
     """An :class:`~hierarchical_ad_pop_engine.contracts.EnvironmentSolver`.
 
-    ``theta`` needs ``m_min``, ``m_max``, ``chi_loc``, ``chi_scale``, ``kernel_a``, ``kernel_b``
-    and whatever ``log_natal_mass`` reads. Natal spins are a Gaussian truncated to
-    ``[0, 1]``.
+    ``theta`` needs ``m_min``, ``m_max``, ``chi_loc``, ``chi_scale``, whatever
+    ``log_natal_mass`` reads, and ``kernel_a`` and ``kernel_b`` or whatever ``pairing``
+    reads. Natal spins are a Gaussian truncated to ``[0, 1]``.
 
     Two optional entries of ``env.extras`` are used, as in the clocked reference solver:
     ``m_max`` [solar masses] replaces ``theta["m_max"]``, and ``t_expand`` [Gyr] makes the
@@ -102,11 +96,21 @@ class PairFlowSolver(eqx.Module):
     log_natal_mass: Callable = eqx.field(static=True, default=gaussian_natal)
     #: Integration time in Gyr after the environment forms.
     t_max: float = 13.0
-    n_seed: int = eqx.field(static=True, default=1024)
-    n_steps: int = eqx.field(static=True, default=128)
-    #: Remnants and atoms kept per step; there are ``n_steps * births`` atoms. Keep that
-    #: product at least three times ``n_seed``, or late generations come out too rare.
+    n_seed: int = eqx.field(static=True, default=512)
+    n_steps: int = eqx.field(static=True, default=96)
+    #: Remnants and atoms kept per step; there are ``n_steps * births`` atoms. With 32
+    #: births, 96 steps follow the cascade to a depletion of 0.95.
     births: int = eqx.field(static=True, default=32)
+    #: Stop at this fraction of black holes used up, in place of ``t_max``. Ages are still
+    #: in Gyr.
+    depletion: Optional[float] = None
+    #: ``pairing(theta, m_heavy, m_light)``, in place of the kernels of ``settings``. It needs
+    #: no upper bound.
+    pairing: Optional[Callable] = eqx.field(static=True, default=None)
+    #: Draw partners by occupancy and births by flow, not uniformly; see the module text.
+    follow_flow: bool = eqx.field(static=True, default=True)
+    #: Partners tried by each slot per step, each a cheap array operation.
+    partners: int = eqx.field(static=True, default=1)
     #: Spin-orientation model, or None for aligned spins.
     orientation: Optional[eqx.Module] = None
     #: "published" or "legacy" (see :mod:`..remnants.published`), or "none" to keep every
@@ -132,8 +136,10 @@ class PairFlowSolver(eqx.Module):
                 "PairFlowSolver supports one pairwise kernel: no exchange, second kernel, "
                 "driven pool, second-generation boost or segregated draws"
             )
-        if 2 * self.births > self.n_seed:
-            raise ValueError("births must be at most n_seed / 2")
+        if s.orient_g1_kappa is not None or s.retain_all:
+            raise NotImplementedError("use orientation, and recoil='none' to keep every remnant")
+        if self.births > self.n_seed:
+            raise ValueError("births must be at most n_seed")
 
     # -- contract ---------------------------------------------------------------
 
@@ -142,6 +148,8 @@ class PairFlowSolver(eqx.Module):
 
     def solve_with_report(self, theta, env: EnvBatch, key) -> tuple[MergerAtoms, CascadeReport]:
         row = (env.v_esc, env.n_bh, env.log_rate_const, env.extras)
+        if self.depletion is not None and "t_expand" in env.extras:
+            raise NotImplementedError("t_expand needs the clock, not a depletion target")
         if self.common_draws:
             shared, xs = self._randoms(key), (row, None)
         else:
@@ -165,24 +173,23 @@ class PairFlowSolver(eqx.Module):
     def _randoms(self, key):
         k_mass, k_spin, k_shuffle, k_pair, k_age, k_tilt = jax.random.split(key, 6)
         n, b, t = self.n_seed, self.births, self.n_steps
-        # Stratified in mass and in spin, with the spin strata shuffled.
+        # Stratified in mass and in spin, in unrelated random orders.
+        k1, k2 = jax.random.split(k_shuffle)
         u_mass = (jnp.arange(n) + jax.random.uniform(k_mass, (n,))) / n
         u_spin = (jnp.arange(n) + jax.random.uniform(k_spin, (n,))) / n
-        u_spin = jax.random.permutation(k_shuffle, u_spin)
-        slots = n + t * b
-
-        def order(k):
-            # Random order of the slots in use, with the unused slots last.
-            r = jax.random.uniform(jax.random.fold_in(k_pair, k), (slots,))
-            return jnp.argsort(jnp.where(jnp.arange(slots) < n + k * b, r, 2.0))
-
+        u_mass, u_spin = jax.random.permutation(k1, u_mass), jax.random.permutation(k2, u_spin)
+        k1, k2, k3, k4 = jax.random.split(k_pair, 4)
+        u_table = jax.random.uniform(k4, (t,))
+        u_shift = jax.random.uniform(k1, (t, self.partners))
+        u_birth = (jnp.arange(b) + jax.random.uniform(k2, (t, b))) / b
+        round_ = jax.random.randint(k3, (t, b), 0, self.partners)
         u_age = jax.random.uniform(k_age, (t, b))
         tilts = None
         if self.orientation is not None:
             t1, p1, t2, p2 = self.orientation.sample(k_tilt, t * b)
             tilts = jnp.stack([jnp.cos(t1), jnp.cos(t2), p2 - p1]).reshape(3, t, b)
             tilts = jnp.moveaxis(tilts, 1, 0)
-        return u_mass, u_spin, jax.lax.map(order, jnp.arange(t)), u_age, tilts
+        return u_mass, u_spin, (u_shift, u_table, u_birth, round_), u_age, tilts
 
     def _remnant(self, m1, m2, c1, c2, tilt, v_esc):
         """Remnant mass, spin magnitude and retained fraction; ``m1 >= m2``."""
@@ -214,11 +221,10 @@ class PairFlowSolver(eqx.Module):
 
     def _one(self, theta, row, randoms):
         v_esc, n_bh, log_gamma, extras = row
-        u_mass, u_spin, order, u_age, tilts = randoms
+        u_mass, u_spin, pairing, u_age, tilts = randoms
         n, b, t = self.n_seed, self.births, self.n_steps
         slots = n + t * b
-        half = slots // 2
-        a, kb, lo = theta["kernel_a"], theta["kernel_b"], theta["m_min"]
+        lo = theta["m_min"]
         hi = extras.get("m_max", theta["m_max"])
         m_grid = jnp.exp(jnp.linspace(jnp.log(lo), jnp.log(hi), 2048))
         chi_grid = jnp.linspace(0.0, 1.0, 1024)
@@ -232,34 +238,101 @@ class PairFlowSolver(eqx.Module):
         scale = n_bh / n
         rate = jnp.exp(log_gamma) * scale
 
+        def pair_rate(heavy, light):
+            if self.pairing is not None:
+                return self.pairing(theta, heavy, light)
+            return kernel_K(heavy, light, theta["kernel_a"], theta["kernel_b"], self.settings)
+
         # Steps of equal fractional depletion for a pool that decays as 1 / (1 + t / tau).
         partner = jax.random.permutation(jax.random.PRNGKey(0), m0)
-        mean_k = jnp.mean(kernel_K(m0, partner, a, kb, self.settings))
+        mean_k = jnp.mean(pair_rate(jnp.maximum(m0, partner), jnp.minimum(m0, partner)))
         tau = 2.0 / (rate * n * mean_k)
         # With expansion, integrate in the time s with ds = dt / (1 + t / t_expand).
         t_exp = extras.get("t_expand")
         s_max = self.t_max if t_exp is None else t_exp * jnp.log1p(self.t_max / t_exp)
         edges = tau * jnp.expm1(jnp.linspace(0.0, 1.0, t + 1) * jnp.log1p(s_max / tau))
+        width = jnp.diff(edges)
+        # Length of the previous step over this one.
+        previous = jnp.concatenate([jnp.zeros(1), width[:-1]]) / width
+        if self.depletion is not None:
+            # The pool shrinks by a fixed factor per step, and each step finds its length.
+            factor = (1 - self.depletion) ** (1 / t)
+            goal = n * factor ** jnp.arange(1, t + 1)
+            previous = jnp.full(t, factor)
+        else:
+            goal = jnp.zeros(t)
 
         def step(carry, x):
-            m, chi, occ, gen = carry
-            k, t0, dt, order, u_age, tilt = x
+            m, chi, occ, gen, t0 = carry
+            k, dt, previous, goal, (u_shift, u_table, u_birth, round_), u_age, tilt = x
             in_use = n + k * b
-            i, j = order[: 2 * half : 2], order[1 : 2 * half : 2]
-            swap = m[i] < m[j]
-            i, j = jnp.where(swap, j, i), jnp.where(swap, i, j)
-            o1, o2 = occ[i], occ[j]
-            kernel = kernel_K(m[i], m[j], a, kb, self.settings)
-            delta = _react(o1, o2, rate * kernel * (in_use - 1) * dt)
-            # Pairs come in random order, so the first ``b`` are a uniform subset.
-            i, j = i[:b], j[:b]
+            slot = jnp.arange(slots)
+            # The uniform offset makes each partner uniform over the slots in use. The
+            # irrational stride spreads neighbours out: later generations sit together.
+            stride = (jnp.arange(1, self.partners + 1) * 0.6180339887498949) % 1.0
+            place = (slot * stride[:, None] + u_shift[:, None]) % 1.0
+            if self.follow_flow:
+                held = jax.lax.stop_gradient(occ)
+                cdf = jnp.cumsum(held)
+                # A table that lists each slot in proportion to what it holds.
+                end = jnp.ceil(cdf / cdf[-1] * slots - u_table).astype(int)
+                table = jnp.cumsum(jnp.zeros(slots + 1, int).at[end].add(1))[:slots]
+                table = jnp.minimum(table, in_use - 1)
+                partner = table[jnp.minimum(jnp.floor(place * slots).astype(int), slots - 1)]
+                chance = held[partner] / cdf[-1]
+            else:
+                partner = jnp.minimum(jnp.floor(place * in_use).astype(int), in_use - 1)
+                partner = jnp.where(slot < in_use, partner, slot)
+                chance = 1 / in_use
+            kernel = pair_rate(jnp.maximum(m, m[partner]), jnp.minimum(m, m[partner]))
+            # Remnants of the last step missed half of it on average: make up for that now.
+            present = occ * jnp.where(slot >= jnp.maximum(in_use - b, n), 1 + previous / 2, 1.0)
+            chance = jnp.where(chance > 0, chance, 1.0)
+            # Every pair is tried from both ends, ``partners`` times.
+            delta = kernel * present * present[partner] / chance / (2 * self.partners)
+            delta = jnp.where((slot < in_use) & (partner != slot), delta, 0.0)
+
+            def consumed(delta):
+                return jnp.sum(delta, 0) + jnp.zeros(slots).at[partner].add(delta)
+
+            # A stratified uniform subset of the pairs tried.
+            if self.follow_flow:
+                per_slot = jax.lax.stop_gradient(delta).T.reshape(-1)
+                cdf = jnp.cumsum(per_slot)
+                index = jnp.searchsorted(cdf, u_birth * cdf[-1], side="right")
+                index = jnp.minimum(index, per_slot.size - 1)
+                picked = (index % self.partners, index // self.partners)
+                odds = b * per_slot[index] / cdf[-1]
+            else:
+                picked = (round_, jnp.floor(u_birth * in_use).astype(int))
+                odds = b / (in_use * self.partners)
+            odds = jnp.where(odds > 0, odds, 1.0)
+            i, j = picked[1], partner[picked]
+            i, j = jnp.where(m[i] >= m[j], i, j), jnp.where(m[i] >= m[j], j, i)
             m1, m2, c1, c2, g1, g2 = m[i], m[j], chi[i], chi[j], gen[i], gen[j]
-            flow = delta[:b] * (in_use // 2) / b
-            age, v_now = t0 + u_age * dt, v_esc
+            v_now = v_esc
             if t_exp is not None:
-                v_now = v_esc * jnp.exp(-age / (3 * t_exp))
-                age = t_exp * jnp.expm1(age / t_exp)
+                v_now = v_esc * jnp.exp(-(t0 + u_age * dt) / (3 * t_exp))
             mass, spin, keep = self._remnant(m1, m2, c1, c2, tilt, v_now)
+            before, speed = jnp.sum(occ), jnp.sum(delta)
+            if self.depletion is not None:
+                share_kept = delta[picked] / odds
+                share_kept = share_kept / jnp.maximum(jnp.sum(share_kept), 1e-30)
+                amount = (before - goal) / (speed * (2 - jnp.sum(keep * share_kept)))
+                dt = amount * (1 + 2 * amount * speed / before) / rate
+            else:
+                # The holes present react with fewer and fewer: make dn/dt = -2 c n^2 exact.
+                amount = rate * dt / (1 + 2 * rate * dt * speed / before)
+            delta = amount * delta
+            want = consumed(delta)
+            over = want > occ
+            fit = jnp.where(over, occ / jnp.where(over, want, 1.0), 1.0)
+            delta = delta * jnp.minimum(fit, fit[partner])
+            capped = 1 - jnp.sum(delta) / jnp.maximum(jnp.sum(want) / 2, 1e-30)
+            flow = delta[picked] / odds
+            age = t0 + u_age * dt
+            if t_exp is not None:
+                age = t_exp * jnp.expm1(age / t_exp)
             born = keep * flow
             new = in_use + jnp.arange(b)
             atom = dict(
@@ -270,19 +343,24 @@ class PairFlowSolver(eqx.Module):
             )
             if tilt is not None:
                 atom["cos_tilt1"], atom["cos_tilt2"] = tilt[0], tilt[1]
-            first, second = order[: 2 * half : 2], order[1 : 2 * half : 2]
-            left = occ.at[first].add(-delta).at[second].add(-delta)
-            used = jnp.sum(delta) / jnp.maximum(jnp.sum(occ), 1e-30)
+            left = jnp.maximum(occ - consumed(delta), 0.0)
             carry = (
                 m.at[new].set(jnp.where(born > 0, mass, lo)),
                 chi.at[new].set(spin),
                 left.at[new].set(born),
                 gen.at[new].set(jnp.maximum(g1, g2) + 1),
+                t0 + dt,
             )
-            return carry, (atom, used)
+            after = jnp.sum(carry[2])
+            used = 1 - (before + u_age * (after - before)) / n
+            return carry, (atom, used, capped)
 
-        xs = (jnp.arange(t), edges[:-1], jnp.diff(edges), order, u_age, tilts)
+        xs = (jnp.arange(t), width, previous, goal, pairing, u_age, tilts)
         # Recomputing a step costs less than storing it: the gradient is faster and smaller.
-        (_, _, occ, _), (atoms, used) = jax.lax.scan(jax.checkpoint(step), (m, chi, occ, gen), xs)
+        start = (m, chi, occ, gen, jnp.zeros(()))
+        (_, _, occ, _, _), out = jax.lax.scan(jax.checkpoint(step), start, xs)
+        atoms, used, capped = out
         atoms = {name: x.reshape(-1) for name, x in atoms.items()}
-        return atoms, CascadeReport(n_left=jnp.sum(occ) * scale, max_step=jnp.max(used))
+        return atoms, CascadeReport(
+            n_left=jnp.sum(occ) * scale, max_capped=jnp.max(capped), depletion=used.reshape(-1)
+        )

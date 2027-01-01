@@ -76,10 +76,9 @@ def direct(rng, n, depletion):
 def weighting(n=1000):
     import red_team.backup_particle_mc as mc
 
-    flow = PairFlowSolver(t_max=150.0, recoil="none", radiated_mass="legacy")
-    # Enough time to pass every depletion below; each run is cut where it gets there.
-    a = jax.jit(flow.solve)(THETA, env(1.0, n_bh=n, rate=2e-4), jax.random.PRNGKey(0))
-    w, age, m1 = (np.asarray(x) for x in (np.exp(a.log_w), a.age, a.m1))
+    flow = PairFlowSolver(depletion=0.6, recoil="none", radiated_mass="legacy")
+    a, report = jax.jit(flow.solve_with_report)(THETA, env(1.0, n_bh=n), jax.random.PRNGKey(0))
+    w, m1, used = (np.asarray(x) for x in (np.exp(a.log_w), a.m1, report.depletion))
     gen = np.maximum(a.gen1, a.gen2)
     print("merged fraction | cascade | gen 2 | gen >=3 | m1 > 60 (each +- standard error)")
     for depletion in (0.3, 0.45, 0.6):
@@ -100,10 +99,8 @@ def weighting(n=1000):
             assert reached > 0.99 * depletion
             m, weight = m[weight > 0], weight[weight > 0]
             old.append(summary(weight, np.maximum(m[:, 4], m[:, 5]), m[:, 0]))
-        assert w.sum(1).min() > depletion * n, "raise t_max"
         for e in range(N_ENV):
-            k = np.argsort(age[e])
-            k = k[np.cumsum(w[e][k]) <= depletion * n]
+            k = used[e] <= depletion
             new.append(summary(w[e][k], gen[e][k], m1[e][k]))
         ref = [direct(np.random.default_rng(s), n, depletion) for s in range(64)]
         for label, x in (("old", old), ("new", new), ("direct", ref)):
