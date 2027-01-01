@@ -236,6 +236,17 @@ def expand_natal(rows, K, keep, spin, seed=778, kappa_vmf=50.0, natal_rows=None,
     return V, grp, logw
 
 
+def _blocks(f, pts, Pj, safe, chunk):
+    """f over rows in fixed-size padded blocks (one compiled shape)."""
+    ll = np.empty(len(pts))
+    for s in range(0, len(pts), chunk):
+        blk = pts[s:s + chunk]; n = len(blk)
+        if n < chunk:
+            blk = np.concatenate([blk, np.tile(safe, (chunk - n, 1))])
+        ll[s:s + n] = np.asarray(f(jnp.asarray(blk), Pj))[:n]
+    return ll
+
+
 def precompute_sparse(tables, rows, kappa0, nodes=32, chunk=16384, events=None, padding_rows=None,
                       windows=None, prune=40.0, group=None, n_virtual=1, row_logw=None):
     """As precompute_log_I, but keep the per-node integrand so kappa can vary afterwards:
@@ -270,12 +281,13 @@ def precompute_sparse(tables, rows, kappa0, nodes=32, chunk=16384, events=None, 
         base = lwt[kk] + t[kk] - np.log(mc[J[jj]]) + np.asarray(log_pz(jnp.asarray(z[jj, kk]), kappa0, lnorm))
         if row_logw is not None:
             base = base + row_logw[J[jj]]
-        ll = np.empty(len(pts))
-        for s in range(0, len(pts), chunk):
-            blk = pts[s:s + chunk]; n = len(blk)
-            if n < chunk:
-                blk = np.concatenate([blk, np.tile(P["x_safe"], (chunk - n, 1))])
-            ll[s:s + n] = np.asarray(f(jnp.asarray(blk), Pj))[:n]
+        cut = float(os.environ.get("NATIVE9D_CUT", 0))
+        if cut and "cart" not in P:       # tree tilt only where the smooth part is within cut of the event maximum
+            pre = base + _blocks(_EVAL.setdefault("smooth", jax.jit(N9.log_smooth)), pts, Pj, P["x_safe"], chunk)
+            hot = np.flatnonzero(pre > pre.max() - cut); ll = np.full(len(pts), -np.inf)
+            ll[hot] = _blocks(f, pts[hot], Pj, P["x_safe"], chunk)
+        else:
+            ll = _blocks(f, pts, Pj, P["x_safe"], chunk)
         a = base + ll
         n_pts += len(pts)
         fin = np.isfinite(a) & (a > -1e9)
@@ -521,7 +533,8 @@ class InjectionSelection9D:
         terms = []
         for c1, c2 in self.combos:
             sel = ((d1 == c1) & (d2 == c2)).astype(w.dtype)
-            rho = self._interp(self._deposit(rows, w * sel))
+            # checkpointed: the reverse pass otherwise stores 16 corner products per combo at 1.6e6 injections
+            rho = jax.checkpoint(lambda ws: self._interp(self._deposit(rows, ws)))(w * sel)
             terms.append(jnp.log(jnp.maximum(rho, 1e-300)) + self._log_dir(c1, self.c1, beta)
                          + self._log_dir(c2, self.c2, beta))
         return logsumexp(jnp.stack(terms), 0) + log_pz(self.z, kappa) + self.base

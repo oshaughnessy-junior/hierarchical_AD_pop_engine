@@ -45,36 +45,38 @@ from jax.scipy.special import logsumexp
 import red_team.backup_particle_mc as bpm
 
 
-def check_supported():
+def check_supported(settings):
     """the shadow trace covers the soft-gate options used by the B-series fits."""
     bad = []
-    if bpm.EXCHANGE_MODE not in (0, 1, 2):
-        bad.append(f"EXCHANGE_MODE={bpm.EXCHANGE_MODE}")
-    if bpm.SEGREGATION_N != 0.0:
+    if settings.exchange_mode not in (0, 1, 2):
+        bad.append(f"EXCHANGE_MODE={settings.exchange_mode}")
+    if settings.segregation_n != 0.0:
         bad.append("SEGREGATION_N")
-    if bpm.KERNEL_2G_ON:
+    if settings.kernel_2g_on:
         bad.append("KERNEL_2G_ON")
-    if bpm.SUMK_ON:
+    if settings.sumk_on:
         bad.append("SUMK_ON")
-    if bpm.DRIVEN_MODE:
+    if settings.driven_mode:
         bad.append("DRIVEN_MODE")
     if bad:
         raise NotImplementedError("pathweight cascade does not support: " + ", ".join(bad))
 
 
-def run_shadow(cfg, key, budget_scale=1.5, steps_scale=1.0, n_steps_mult=3.0):
+def run_shadow(cfg, key, budget_scale=1.5, steps_scale=1.0, n_steps_mult=3.0, settings=None):
     """theta-independent shadow cascade on the proposal draws, with its trace.
 
     budget_scale extends the shadow's depletion budget and steps_scale its scan
     length, so the target world (which stops at its own budget or after the
     committed number of steps on its own clock) can run past the shadow's stop."""
-    check_supported()
+    settings = bpm.settings_from_globals() if settings is None else settings
+    check_supported(settings)
     if cfg.orientation is not None and not bpm._orientation_is_aligned(cfg.orientation):
         raise NotImplementedError("pathweight cascade: Aligned orientation only")
     n_init = int(cfg.n_seed)
     n_target = max(1, int(cfg.depletion_fraction * n_init * float(n_steps_mult)))
     n_sh = n_target if steps_scale == 1.0 else int(round(n_target * float(steps_scale)))
-    out = bpm.particle_mc_jax_soft(cfg, key, n_steps=n_sh, trace=True, budget_scale=float(budget_scale))
+    out = bpm.particle_mc_jax_soft(cfg, key, n_steps=n_sh, trace=True, budget_scale=float(budget_scale),
+                                   settings=settings)
     if int(out["stats"]["n_init"]) != n_init:
         raise RuntimeError("proposal length differs from cfg.n_seed")
     tr = {k: np.asarray(v) for k, v in out["trace"].items()}
@@ -82,8 +84,8 @@ def run_shadow(cfg, key, budget_scale=1.5, steps_scale=1.0, n_steps_mult=3.0):
     return dict(tr=tr, m_slot=np.asarray(out["m_active"]), n_init=int(st["n_init"]),
                 n_steps=int(st["n_steps"]), S=int(st["n_slots"]), n_steps_target=n_target,
                 f_dep=float(cfg.depletion_fraction), budget_scale=float(budget_scale),
-                exchange_mode=int(bpm.EXCHANGE_MODE), exchange_c=float(bpm.EXCHANGE_C),
-                intr_n=float(bpm.EXCHANGE_INTRUDER_N), mref=float(bpm.SEGREGATION_MREF),
+                exchange_mode=int(settings.exchange_mode), exchange_c=float(settings.exchange_c),
+                intr_n=float(settings.exchange_intruder_n), mref=float(settings.segregation_mref),
                 shadow_depletion=float(st["depletion"]))
 
 

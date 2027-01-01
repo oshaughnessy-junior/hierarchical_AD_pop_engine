@@ -116,6 +116,25 @@ def log_natal_mass(
     return jnp.where(inside, log_prob, -jnp.inf)
 
 
+def _truncnorm_logpdf(m, mu, sigma, m_min, m_max) -> Array:
+    """``truncnorm.logpdf`` whose support test compares masses, not scaled values.
+
+    ``jax.scipy`` tests ``(m - mu)/sigma`` against ``(m_min - mu)/sigma``.  At a grid
+    node on the boundary those round differently as ``mu`` and ``sigma`` vary, so
+    the node switches on and off and the density jumps.  The tolerance covers
+    masses that went through ``exp(log(m))`` in single precision.
+    """
+    tol = 1e-6
+    inside = (m >= m_min * (1 - tol)) & (m <= m_max * (1 + tol))
+    # Normalisation read off at the most probable mass, strictly inside the support.
+    width = m_max - m_min
+    ref = jnp.clip(mu, m_min + 1e-3 * width, m_max - 1e-3 * width)
+    log_norm = norm.logpdf(ref, mu, sigma) - truncnorm.logpdf(
+        ref, a=(m_min - mu) / sigma, b=(m_max - mu) / sigma, loc=mu, scale=sigma
+    )
+    return jnp.where(inside, norm.logpdf(m, mu, sigma) - log_norm, -jnp.inf)
+
+
 def log_natal_mass_gaussian(
     m: Array,
     mu: ArrayLike,
@@ -150,9 +169,7 @@ def log_natal_mass_gaussian(
         ``log f_IMF(m)``, normalised so ``∫ exp(log f) dm = 1`` over
         ``[m_min, m_max]``.
     """
-    a = (m_min - mu) / sigma
-    b = (m_max - mu) / sigma
-    return truncnorm.logpdf(m, a=a, b=b, loc=mu, scale=sigma)
+    return _truncnorm_logpdf(m, mu, sigma, m_min, m_max)
 
 
 def log_natal_mass_two_gaussian(
@@ -209,12 +226,8 @@ def log_natal_mass_two_gaussian(
     mu_2 = jnp.asarray(mu_2)
     sigma_2 = jnp.asarray(sigma_2)
     lambda_2 = jnp.asarray(lambda_2)
-    a1 = (m_min - mu_1) / sigma_1
-    b1 = (m_max - mu_1) / sigma_1
-    a2 = (m_min - mu_2) / sigma_2
-    b2 = (m_max - mu_2) / sigma_2
-    log_c1 = truncnorm.logpdf(m, a=a1, b=b1, loc=mu_1, scale=sigma_1)
-    log_c2 = truncnorm.logpdf(m, a=a2, b=b2, loc=mu_2, scale=sigma_2)
+    log_c1 = _truncnorm_logpdf(m, mu_1, sigma_1, m_min, m_max)
+    log_c2 = _truncnorm_logpdf(m, mu_2, sigma_2, m_min, m_max)
     log_w1 = jnp.log1p(-lambda_2) + log_c1
     log_w2 = jnp.log(lambda_2) + log_c2
     return jnp.logaddexp(log_w1, log_w2)
