@@ -167,7 +167,7 @@ rates fixed. The merger lists alone do not measure the evolving black-hole inven
    the scalings as free parameters with wide priors.
 3. **The hierarchical share depends strongly on natal spin.** CMC black holes are born
    without spin. At 120 km/s (N = 1.6e6) the updated zero-spin model gives 17.7% of mergers a
-   remnant parent. CMC has 17.1%.
+   remnant parent, and 10.5% for half-normal spins of scale 0.1. CMC has 17.1%.
 
 ### Hierarchical mergers against CMC
 
@@ -191,8 +191,23 @@ kernel use at least 1,024 particles and check convergence for the observable of
 interest. In a separate 213 km/s run (64 clusters, seed 87), increasing ``n_max``
 from 1,024 to 2,048 changed the remnant share from 33.44% to 33.48% and the heavy
 share from 12.81% to 12.72%. The default 256 gave 34.11% and 13.84%.
-Earlier holdout checks predate the corrected removal law. Loose clusters in particular
-need independent validation before relying on the hierarchical share.
+
+Sizes and metallicities not used to choose the pairing law, with 48 simulated clusters
+each at ``n_max=1024``, zero spin and statistical errors of 0.5% or less:
+
+| Stars, virial radius | Z, model (CMC range) | Natal cutoff | Remnant parent, model | CMC |
+|---|---|---|---|---|
+| 1.6e6, 2 pc | 0.0006 (to 0.002) | 40.5 | 13.6% | 11.5% |
+| 1.6e6, 4 pc | 0.0006 (to 0.002) | 40.5 | 11.4% | 6.5% |
+| 3.2e6, 2 pc | 0.0006 (to 0.002) | 40.5 | 17.8% | 20.7% |
+| 8e5, 1 pc | 0.008 (0.0063 to 0.011) | 26 | 12.9% | 14.0% |
+| 1.6e6, 1 pc | 0.008 (0.0063 to 0.011) | 26 | 16.8% | 19.3% |
+| 1.6e6, 1 pc | 0.02 | 15 | 16.7% | 20.2% |
+| 3.2e6, 1 pc | 0.02 | 15 | 23.6% | 28.7% |
+| 1e7, 2 pc | 0.02 | 15 | 30.3% | 35.1% |
+
+Seven of eight are within 25%. Loose clusters (1.6e6, 4 pc) come out 75% too high, so
+use the hierarchical share there with care.
 
 Why a steep law: the recoil fits keep the same fraction of remnants as CMC, event by
 event (for example 86.0% in both for first-generation mergers at 100 to 140 km/s). The
