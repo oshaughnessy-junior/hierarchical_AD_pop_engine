@@ -159,16 +159,31 @@ Solver timings on four CPU cores, isotropic spins, from PR 7:
 Cost grows in proportion to the number of environments, and memory levels off because
 environments are solved in groups. A GPU timing is still needed.
 
-Bank sizes below come from the light-cone reference solver. The first row is measured
-on four CPU cores. The others are extrapolated.
+Bank sizes on four CPU cores. Only the first row is measured in full. The others are
+extrapolated from small runs.
 
-| Bank | Environments | Mergers | Cost | Size |
-|---|---|---|---|---|
-| Test | 30,000 | 1.7 million | 18 s | 75 MB |
-| One population model | 300,000 | 17 million | 3 to 5 min | 0.75 GB |
-| 500 population models | 300,000 each | 17 million each | 150 core hours | 400 GB before thinning |
+| Bank | Solver | Environments | Mergers stored | Time | Size |
+|---|---|---|---|---|---|
+| Test | Clocked reference | 30,000 | 1.7 million | 18 s | 75 MB |
+| One population model | Clocked reference | 300,000 | 17 million | 3 to 5 min | 0.75 GB |
+| One population model | New cascade | 300,000 | 920 million | 2.5 h | 40 GB, or 2 GB thinned |
+
+For 500 population models that is about 150 core hours with the reference solver and
+5,000 with the new cascade. Use the reference solver for banks unless gradients in
+natal or kernel parameters are needed. The new cascade stores 3,072 mergers per
+environment by default. Fewer per environment may be enough when a bank has many
+environments, and that should be tested before any large run.
+
+Each job thins its own part of a bank before returning it. In a test on 1.8 million
+mergers, keeping 5.5% left at least 96% of the effective environments and changed
+rates by about 1%.
 
 Mergers above 60 solar masses set the size. The test bank has 22,000 effective
-environments for the total local rate but only 93 for that tail. The reference solver
-has no exchange interactions and its cluster scalings are not calibrated. The
-500-model grid waits for both.
+environments for the total local rate but only 93 for that tail. Neither solver has
+exchange interactions in this mode, and the cluster scalings are not calibrated. The
+500-model grid waits for that calibration.
+
+## Merge order
+
+PR 5 (this plan), then PR 7 (solvers), then PR 6 (light cone). PRs 2, 3 and 4 carry the
+base underneath them into `main`.
