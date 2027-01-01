@@ -10,7 +10,7 @@ they differ from the fits they cite:
 * The mass fit radiates 1.7% for equal nonspinning holes, where numerical
   relativity gives 4.8%.
 
-Recoil: Lousto et al. 2012, arXiv:1201.1923, as in ``clusterbh_jax``. Mass:
+Recoil: Lousto et al. 2012, arXiv:1201.1923. Mass:
 Barausse, Morozova and Rezzolla 2012, arXiv:1206.3803.
 """
 

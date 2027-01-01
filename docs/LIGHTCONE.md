@@ -168,8 +168,11 @@ The natal masses must follow metallicity. The upper end for first-generation mem
 CMC mergers is about 42 Msun at Z = 0.002, 28 at 0.0063, 21 at 0.011 and 15 at 0.02, apart
 from rare products of stellar collisions.
 
-`PairFlowSolver` does not model these losses and refuses such environments. Use
-`ClockedCoagulation`.
+`PairFlowSolver` models these clusters too. Set `mass_bins=16` for `CMC_PAIRING`. It is a
+mean-field solver: in clusters with escape speeds of 120 km/s and above, single runs can run
+away because rare heavy black holes take most encounters, and results at 185 and 213 km/s
+are wrong. Use `solve_with_report`, and redo environments whose `max_capped` is close to 1
+with `ClockedCoagulation`. Use `ClockedCoagulation` throughout above 140 km/s.
 
 ## Limits
 

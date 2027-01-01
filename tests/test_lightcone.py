@@ -24,6 +24,7 @@ from hierarchical_ad_pop_engine.lightcone import (
     grid_log_q,
     star_cluster_batch,
 )
+from hierarchical_ad_pop_engine.spin_orientation import Isotropic
 from tests.reference import exact_cascade
 
 
@@ -409,7 +410,21 @@ def test_cmc_merger_totals():
     np.testing.assert_allclose(total, [107, 284, 723], rtol=0.2)
 
 
-def test_production_solver_refuses_a_loss_it_does_not_model():
-    env = cmc_cluster_batch(jnp.full(1, 5e5), jnp.ones(1), jnp.zeros(1))
-    with pytest.raises(NotImplementedError, match="loss_per_merger"):
-        PairFlowSolver(log_natal_mass=powerlaw_natal).solve(THETA, env, jax.random.PRNGKey(0))
+def test_production_solver_matches_the_clocked_solver_on_cmc_clusters():
+    # Small clusters, where the mean field is valid: 8e5 stars, 1 pc, 85 km/s.
+    theta = dict(THETA, alpha=0.6, m_max=40.5, chi_max=0.0, chi_loc=0.0, chi_scale=1e-3,
+                 **CMC_PAIRING)
+
+    def run(solver, n_env):
+        full = jnp.ones(n_env)
+        env = cmc_cluster_batch(0.603 * 8e5 * full, 0.82 * full, 0 * full, metallicity=6e-4)
+        atoms = solver.solve(theta, env, jax.random.PRNGKey(0))
+        w = np.exp(atoms.log_w)
+        later = np.sum(w * (np.maximum(atoms.gen1, atoms.gen2) > 1), axis=1)
+        rows = np.stack([w.sum(1), later], axis=1)
+        return rows.mean(0), rows.std(0) / np.sqrt(n_env)
+
+    flow, flow_err = run(PairFlowSolver(log_natal_mass=powerlaw_natal, t_max=13.8,
+                                        orientation=Isotropic.default(), mass_bins=16), 16)
+    exact, exact_err = run(ClockedCoagulation(n_max=1024), 48)
+    assert np.all(np.abs(flow - exact) < 4 * np.hypot(flow_err, exact_err) + 0.01 * exact)
