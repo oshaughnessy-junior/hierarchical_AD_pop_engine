@@ -202,10 +202,12 @@ metallicities 0.0002 to 0.025, initial escape speeds 21 to 213 km/s). Status:
 The new cascade supports the calibrated clusters. With the steep pairing law it agrees with
 the clocked reference solver up to 120 km/s. At 213 km/s it fails, because rare heavy
 black holes should meet partners one at a time and the mean-field equations do not describe
-that. Use the clocked reference solver there. Plan the 500-model grid on this basis, and
+that. Use the clocked reference solver there, with
+`n_max` of at least 1024: at 213 km/s the default of 256 gives 13.8% of mergers above 60
+solar masses, against 12.7% at 2048. Plan the 500-model grid on this basis, and
 set its size with a small pilot first.
 
 ## Merge status
 
-PRs 5 (this plan), 7 (solvers) and 6 (light cone) are merged into
+PRs 5 (this plan), 7 (solvers), 6 (light cone) and 8 (cluster calibration) are merged into
 `reassess-9d-repairs-20261210`. PRs 2, 3 and 4 still carry that branch into `main`.
