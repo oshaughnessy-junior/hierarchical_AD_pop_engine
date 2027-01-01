@@ -217,13 +217,14 @@ A pilot with 12 models of 4,096 clusters each, on the clocked reference solver w
 - **Interpolation there:** a quadratic in the three parameters, plus a cubic term in natal
   spin, predicts left-out models within 1.8%. The cubic term was chosen after seeing them,
   so it still needs an independent test.
-- **Not started, above 213 km/s:** a smaller, separate set of faster clusters that follows every black hole, at
-  7.3 core seconds per cluster instead of 0.08. With `n_max` 1024 these clusters give 1.40 ±
-  0.10 times too many local mergers above 60 solar masses. The likely cause is one black
-  hole that grows without limit, at a rate set by the number of particles. The
-  estimate is 1,500 clusters per model and 75 core hours for 24 models, for a 5% error on
-  the share above 60. Decide first whether one black hole may grow to thousands of solar
-  masses or its encounter rate is capped. The solver has no cap yet.
+- **Not started, above 213 km/s:** the same 24 models for faster clusters, following every
+  black hole at 7.3 core seconds per cluster instead of 0.08. With `n_max` 1024 these
+  clusters give 1.40 ± 0.10 times too many local mergers above 60 solar masses.
+- **Growth of one black hole:** without a limit, the median heaviest black hole there reaches
+  12,600 solar masses. PR 10 adds an optional limit, `max_encounter_ratio`. At 10 times the
+  average encounter rate it lowers that to 560 solar masses, leaves the calibrated clusters
+  nearly unchanged, and changes the rate above 60 by 1.25 ± 0.14 at z = 0 and 0.67 ± 0.06 at
+  z = 1. Running both versions takes about 145 core hours.
 - **Main weakness:** 69% of the local rate above 60 solar masses comes from clusters faster
   than 213 km/s, where nothing is calibrated. That share comes from the pilot with `n_max`
   1024, so it is probably too high. The fast set
