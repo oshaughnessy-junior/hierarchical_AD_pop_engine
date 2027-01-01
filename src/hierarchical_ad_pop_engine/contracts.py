@@ -39,8 +39,9 @@ class EnvBatch(eqx.Module):
     n_bh: Array
     #: Log of the encounter rate constant, per Gyr per pair, multiplying ``K(m1, m2)``.
     log_rate_const: Array
-    #: Log density the properties were drawn from, in the coordinates the light cone
-    #: uses for its target density. Zero for a deterministic grid.
+    #: Log density the properties were drawn from, per unit natural log of each varied
+    #: property. For a deterministic grid use ``-log(E * cell)``, where ``cell`` is the
+    #: grid cell size in those logs, so that averaging over ``E`` integrates the target.
     log_q: Array
     #: Further named properties, such as metallicity, that only some solvers read.
     extras: dict[str, Array] = eqx.field(default_factory=dict)
