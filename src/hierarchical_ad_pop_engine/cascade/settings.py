@@ -52,6 +52,8 @@ class CascadeSettings(eqx.Module):
     #: Sigmoid retention of width ``retain_tau`` km/s for aligned spins.
     retain_soft: bool = _static(False)
     retain_tau: Any = 50.0
+    #: Keep every remnant, whatever its kick and ``v_esc``.
+    retain_all: bool = _static(False)
     #: Concentration of first-generation tilts on the misaligned path.
     orient_g1_kappa: Any = None
 
@@ -144,9 +146,10 @@ def kernel_upper_bound(m_min_active, m_max_active, a, b, settings):
         Ma = jnp.maximum((2.0 * m_max_active) ** a, (2.0 * m_min_active) ** a)
         cand_g = Ma * geta_sup(settings)
         if settings.kernel_seg_n != 0.0:
+            mref, half_n = settings.kernel_seg_mref, settings.kernel_seg_n / 2.0
             cand_g = cand_g * jnp.maximum(
-                (m_max_active ** 2 / settings.kernel_seg_mref ** 2) ** (settings.kernel_seg_n / 2.0),
-                (m_min_active ** 2 / settings.kernel_seg_mref ** 2) ** (settings.kernel_seg_n / 2.0))
+                (m_max_active ** 2 / mref ** 2) ** half_n,
+                (m_min_active ** 2 / mref ** 2) ** half_n)
         m = jnp.maximum(m, cand_g)
     return m * 1.05
 

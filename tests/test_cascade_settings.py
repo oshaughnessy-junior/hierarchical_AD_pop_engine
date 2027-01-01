@@ -1,5 +1,6 @@
 """The cascade options are an object, and the old module globals still work."""
 
+import dataclasses
 import sys
 from pathlib import Path
 
@@ -53,3 +54,25 @@ def test_gradient_reaches_a_setting():
         return bpm.particle_mc_jax_soft(CFG, jax.random.PRNGKey(3), settings=s)["w_mergers"].sum()
 
     assert np.isfinite(float(jax.grad(f)(0.5)))
+
+
+def test_retain_all_keeps_every_remnant():
+    settings = CascadeSettings(retain_all=True)
+    slow, fast = (
+        bpm.particle_mc_jax_soft(
+            dataclasses.replace(CFG, v_esc=v), jax.random.PRNGKey(3), settings=settings
+        )["mergers"]
+        for v in (1.0, 1e6)
+    )
+    np.testing.assert_array_equal(slow, fast)
+    assert np.nanmin(slow[:, 6]) == 1.0
+
+
+def test_warns_when_the_depletion_target_is_missed():
+    cfg = dataclasses.replace(CFG, depletion_fraction=0.95)
+    with pytest.warns(UserWarning, match="short of the requested"):
+        out = bpm.particle_mc_jax_soft(cfg, jax.random.PRNGKey(3), n_steps_mult=3.0)
+    assert out["stats"]["depletion"] < 0.94
+    # Inside jit nothing can be raised, so the achieved depletion is returned instead.
+    jitted = jax.jit(lambda k: bpm.particle_mc_jax_soft(cfg, k)["stats"]["depletion"])
+    assert np.isfinite(jitted(jax.random.PRNGKey(3)))

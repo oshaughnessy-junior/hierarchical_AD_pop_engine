@@ -12,6 +12,7 @@ under-produced. New work should use :mod:`.pair_flow`.
 
 from __future__ import annotations
 
+import warnings
 from typing import Optional
 
 import jax
@@ -409,6 +410,10 @@ def run_soft_gate(
             retain = jax.nn.sigmoid((v_esc - v_kick_evt) / retain_tau)
             retain_bool = retain > 0.5
 
+        if settings.retain_all:
+            retain_bool = jnp.ones_like(retain_bool)
+            retain = jnp.ones_like(retain)
+
         # Net occupancy removed by a FULL-δ step is ``mult · δ`` with
         # ``mult = 1`` if retained (2 consumed − 1 born) else ``2``.  Under
         # the soft path ``retain`` is continuous ⇒ ``mult = 2 − retain``.
@@ -543,6 +548,15 @@ def run_soft_gate(
         (mergers_arr, v_kicks_arr, w_mergers_arr, step_flags, tr_arr) = outputs
     else:
         (mergers_arr, v_kicks_arr, w_mergers_arr, step_flags) = outputs
+
+    if not settings.driven_mode and not isinstance(net_removed_f, jax.core.Tracer):
+        reached, asked = float(net_removed_f) / n_init, float(R_target) / n_init
+        if reached < 0.99 * asked:
+            warnings.warn(
+                f"cascade stopped at depletion {reached:.3f}, short of the requested "
+                f"{asked:.3f}; raise n_steps or n_steps_mult",
+                stacklevel=2,
+            )
 
     W_total = jnp.sum(occ_f * w_f)
     out_dict = dict(

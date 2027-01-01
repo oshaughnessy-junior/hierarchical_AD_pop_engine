@@ -932,6 +932,8 @@ EXCHANGE_STE = True
 # free-v_esc fit.  Default False keeps the committed hard retention
 # BIT-FOR-BIT.  v_esc never changes the (F_DEP-set) scan length.
 RETAIN_SOFT = False
+# opt-in: keep every remnant, whatever its kick and v_esc (no ejection).
+RETAIN_ALL = False
 # Softness scale (km/s) of the sigmoid retention (used by the RETAIN_SOFT
 # aligned path and the non-Aligned J2b path).  Default 50.0 is the committed
 # value (bit-for-bit: it is baked into the trace as the same constant).
