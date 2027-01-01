@@ -124,6 +124,9 @@ def test_batch_equals_loop_with_common_draws(orientation):
         one = solver.solve(THETA, _env(v), KEY)
         np.testing.assert_allclose(batch.log_w[e], one.log_w[0], rtol=1e-9)
         np.testing.assert_allclose(batch.m1[e], one.m1[0], rtol=1e-9)
+    # Solving in smaller groups changes nothing, including a last group that is not full.
+    grouped = dataclasses.replace(solver, batch=2).solve(THETA, _env(speeds), KEY)
+    np.testing.assert_allclose(grouped.log_w, batch.log_w, rtol=1e-9)
 
 
 def test_rejects_unsupported_options():

@@ -118,6 +118,8 @@ class PairFlowSolver(eqx.Module):
     #: Use the same random numbers in every environment. Results are then smooth
     #: across environments, but their sampling errors do not average out.
     common_draws: bool = eqx.field(static=True, default=False)
+    #: Environments solved at once. Peak memory grows with this, not with their number.
+    batch: int = eqx.field(static=True, default=32)
 
     def __check_init__(self):
         if self.recoil not in ("published", "legacy", "none"):
@@ -141,10 +143,19 @@ class PairFlowSolver(eqx.Module):
     def solve_with_report(self, theta, env: EnvBatch, key) -> tuple[MergerAtoms, CascadeReport]:
         row = (env.v_esc, env.n_bh, env.log_rate_const, env.extras)
         if self.common_draws:
-            out = jax.vmap(self._one, (None, 0, None))(theta, row, self._randoms(key))
+            shared, xs = self._randoms(key), (row, None)
         else:
-            keys = jax.random.split(key, env.size)
-            out = jax.vmap(lambda x, k: self._one(theta, x, self._randoms(k)))(row, keys)
+            shared, xs = None, (row, jax.random.split(key, env.size))
+
+        def one(x):
+            row, k = x
+            return self._one(theta, row, shared if k is None else self._randoms(k))
+
+        if env.size <= self.batch:
+            out = jax.vmap(one)(xs)
+        else:
+            # Recomputing each group in the backward pass keeps only its inputs in memory.
+            out = jax.lax.map(jax.checkpoint(one), xs, batch_size=self.batch)
         atoms, report = out
         index = jnp.broadcast_to(jnp.arange(env.size)[:, None], atoms["m1"].shape)
         return MergerAtoms(env_index=index, has_clock=True, **atoms), report
@@ -271,6 +282,7 @@ class PairFlowSolver(eqx.Module):
             return carry, (atom, used)
 
         xs = (jnp.arange(t), edges[:-1], jnp.diff(edges), order, u_age, tilts)
-        (_, _, occ, _), (atoms, used) = jax.lax.scan(step, (m, chi, occ, gen), xs)
+        # Recomputing a step costs less than storing it: the gradient is faster and smaller.
+        (_, _, occ, _), (atoms, used) = jax.lax.scan(jax.checkpoint(step), (m, chi, occ, gen), xs)
         atoms = {name: x.reshape(-1) for name, x in atoms.items()}
         return atoms, CascadeReport(n_left=jnp.sum(occ) * scale, max_step=jnp.max(used))
