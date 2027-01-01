@@ -211,16 +211,19 @@ solar masses, against 12.7% at 2048.
 A pilot with 12 models of 4,096 clusters each, on the clocked reference solver with `n_max`
 1024, replaces the 500-model estimate above. One model costs about 350 core seconds.
 
-- **Recommended now:** 24 models of clusters at or below 213 km/s with `n_max` 1024, about
-  7 core hours.
-- **Later:** a smaller, separate set of faster clusters that follows every black hole, at
+- **Done, at or below 213 km/s:** 24 models of 12,000 clusters with `n_max` 1024, in 5.9 core
+  hours. Across models the local share above 60 solar masses runs from 0.52 to 1.23% and the
+  share with a remnant parent from 11.3 to 19.9%. These shares describe only such clusters.
+- **Interpolation there:** a quadratic in the three parameters, plus a cubic term in natal
+  spin, predicts left-out models within 1.8%. The cubic term was chosen after seeing them,
+  so it still needs an independent test.
+- **Not started, above 213 km/s:** a smaller, separate set of faster clusters that follows every black hole, at
   7.3 core seconds per cluster instead of 0.08. With `n_max` 1024 these clusters give 1.40 ±
   0.10 times too many local mergers above 60 solar masses. The likely cause is one black
-  hole that grows without limit, at a rate set by the number of particles.
-- **Precision:** expect about 2% on the local share above 60 solar masses when clusters are
-  drawn by escape speed. The pilot, without that, gave 6 to 9%.
-- **What changes between models:** the share with a remnant parent runs from 18 to 26% and
-  the share above 60 solar masses from 1.6 to 2.3%. The total rate moves by under 0.3%.
+  hole that grows without limit, at a rate set by the number of particles. The
+  estimate is 1,500 clusters per model and 75 core hours for 24 models, for a 5% error on
+  the share above 60. Decide first whether one black hole may grow to thousands of solar
+  masses or its encounter rate is capped. The solver has no cap yet.
 - **Main weakness:** 69% of the local rate above 60 solar masses comes from clusters faster
   than 213 km/s, where nothing is calibrated. That share comes from the pilot with `n_max`
   1024, so it is probably too high. The fast set
