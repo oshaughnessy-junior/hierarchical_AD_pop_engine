@@ -1,0 +1,176 @@
+"""Exact stochastic coagulation with a physical clock, one run per environment.
+
+This is the reference solver for the light cone and for checking faster solvers. Each
+environment is a Gillespie simulation of pairwise mergers at rate
+``exp(log_rate_const) * K(m1, m2)`` per pair, with ``K = (m1+m2)^a q^b``. There is no
+depletion target: an environment evolves until ``t_max`` or until one black hole is left.
+
+If ``extras["t_expand"]`` is present the environment expands while it evolves, with
+``tau = 1 + t/t_expand``: the escape speed falls as ``tau^(-1/3)`` and the encounter
+rate as ``tau^(-1)``. Remnants stay when their recoil is below the current escape speed.
+
+The output is a fixed bank. It is not differentiable in ``theta``; gradients reach the
+environment distribution, formation history and cosmology through the light cone.
+"""
+
+from __future__ import annotations
+
+from typing import Callable
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+from jax import Array
+
+from ..contracts import EnvBatch, MergerAtoms
+from ..kernels import log_pairing_kernel
+from ..remnants.mass import M_rem
+from ..remnants.spin_vector import chi_rem_vec
+from .recoil import recoil_speed
+
+
+def power_law_natal(theta: dict, extras: dict, key: Array, n: int) -> tuple[Array, Array]:
+    """Masses from ``m^-alpha`` on ``[m_min, m_max]``, spins uniform on ``[0, chi_max]``.
+
+    ``extras["m_max"]`` overrides ``theta["m_max"]``, for example for a
+    metallicity-dependent cutoff. ``m_max`` must exceed ``m_min``.
+    """
+    k_m, k_chi = jax.random.split(key)
+    lo = jnp.asarray(theta["m_min"])
+    hi = jnp.asarray(extras.get("m_max", theta["m_max"]))
+    p = 1.0 - jnp.asarray(theta["alpha"])
+    p = jnp.where(jnp.abs(p) < 1e-4, 1e-4, p)
+    u = jax.random.uniform(k_m, (n,))
+    m = lo * jnp.exp(jnp.log1p(u * jnp.expm1(p * jnp.log(hi / lo))) / p)
+    return m, theta["chi_max"] * jax.random.uniform(k_chi, (n,))
+
+
+class ClockedCoagulation(eqx.Module):
+    """``EnvironmentSolver`` with at most ``n_max`` simulated black holes each.
+
+    An environment with more than ``n_max`` is represented by ``n_max`` particles that
+    each stand for several black holes, with the rates scaled to match.
+    """
+
+    n_max: int = eqx.field(static=True, default=256)
+    t_max: float = eqx.field(static=True, default=13.8)
+    #: True draws isotropic spin directions per merger; False aligns all spins.
+    isotropic: bool = eqx.field(static=True, default=True)
+    natal: Callable = eqx.field(static=True, default=power_law_natal)
+
+    def solve(self, theta: dict, env: EnvBatch, key: Array) -> MergerAtoms:
+        if self.n_max < 2:
+            raise ValueError("n_max must be at least 2")
+        keys = jax.random.split(key, env.size)
+        rows = (env.v_esc, env.n_bh, env.log_rate_const, env.extras)
+        atoms = jax.vmap(lambda k, row: self._solve_one(theta, k, *row))(keys, rows)
+        index = jnp.broadcast_to(jnp.arange(env.size)[:, None], atoms.m1.shape)
+        atoms = eqx.tree_at(lambda a: a.env_index, atoms, index)
+        if not self.isotropic:  # the contract's marker for signed aligned spins
+            atoms = eqx.tree_at(lambda a: (a.cos_tilt1, a.cos_tilt2), atoms, (None, None))
+        return atoms
+
+    def _spins(self, key: Array, chi: Array) -> Array:
+        if not self.isotropic:
+            return jnp.stack([jnp.zeros(2), jnp.zeros(2), chi], axis=-1)
+        k1, k2 = jax.random.split(key)
+        cos = jax.random.uniform(k1, (2,), minval=-1.0, maxval=1.0)
+        sin = jnp.sqrt(1.0 - cos**2)
+        phi = 2.0 * jnp.pi * jax.random.uniform(k2, (2,))
+        unit = jnp.stack([sin * jnp.cos(phi), sin * jnp.sin(phi), cos], axis=-1)
+        return chi[:, None] * unit
+
+    def _solve_one(self, theta, key, v_esc, n_bh, log_rate_const, extras) -> MergerAtoms:
+        size = self.n_max
+        a, b = theta.get("kernel_a", 0.0), theta.get("kernel_b", 0.0)
+        k_natal, k_run = jax.random.split(key)
+        m, chi = self.natal(theta, extras, k_natal, size)
+        n0 = jnp.clip(jnp.round(n_bh), 0, size).astype(int)
+        # Real black holes per particle. Pair rates scale with it, since the total
+        # rate per real black hole must not depend on the number of particles.
+        scale = n_bh / jnp.maximum(n0, 1)
+        rate_const = jnp.exp(log_rate_const) * scale
+        # Work in the operational time s with ds = dt/tau, where the rate is constant.
+        t_exp = extras.get("t_expand")
+        s_max = self.t_max if t_exp is None else t_exp * jnp.log1p(self.t_max / t_exp)
+        active = jnp.arange(size) < n0
+        m_lo = jnp.min(jnp.where(active, m, jnp.inf))
+        m_hi = jnp.max(jnp.where(active, m, 0.0))
+
+        blank = MergerAtoms(
+            **{f: jnp.zeros(size - 1) for f in ("chi1", "chi2", "gen1", "gen2", "age")},
+            m1=jnp.ones(size - 1), m2=jnp.ones(size - 1),
+            log_w=jnp.full(size - 1, -jnp.inf),
+            env_index=jnp.zeros(size - 1, int),
+            cos_tilt1=jnp.zeros(size - 1), cos_tilt2=jnp.zeros(size - 1),
+        )
+
+        def log_k_max(m_hi):
+            # Bound over the pool: the mass factor peaks at an extreme total mass and
+            # the mass-ratio factor at q = 1 or at the most unequal pair.
+            return (jnp.maximum(a * jnp.log(2.0 * m_hi), a * jnp.log(2.0 * m_lo))
+                    + jnp.maximum(0.0, b * jnp.log(m_lo / m_hi)))
+
+        def running(state):
+            return (state["n"] >= 2) & (state["s"] < s_max)
+
+        def attempt(state):
+            key, k_s, k_i, k_j, k_u, k_spin, k_phase = jax.random.split(state["key"], 7)
+            n, m, chi, gen = state["n"], state["m"], state["chi"], state["gen"]
+            log_kmax = log_k_max(state["m_hi"])
+            total = 0.5 * rate_const * jnp.exp(log_kmax) * n * (n - 1.0)
+            s = state["s"] + jax.random.exponential(k_s) / total
+            i = jax.random.randint(k_i, (), 0, n)
+            j = jax.random.randint(k_j, (), 0, n - 1)
+            j = jnp.where(j >= i, j + 1, j)
+            log_k = log_pairing_kernel(m[i], m[j], a, b)
+            hit = (jnp.log(jax.random.uniform(k_u)) < log_k - log_kmax) & (s < s_max)
+
+            # Heavier black hole first, as the remnant fits require.
+            big, small = jnp.where(m[i] >= m[j], i, j), jnp.where(m[i] >= m[j], j, i)
+            pair = jnp.stack([big, small])
+            spins = self._spins(k_spin, chi[pair])
+            t = s if t_exp is None else t_exp * jnp.expm1(s / t_exp)
+            v_now = v_esc if t_exp is None else v_esc * (1.0 + t / t_exp) ** (-1 / 3)
+            phase = jnp.pi * jax.random.uniform(k_phase)
+            kept = recoil_speed(m[big], m[small], spins[0], spins[1], phase) < v_now
+            m_new = M_rem(m[big], m[small], spins[0, 2], spins[1, 2])
+            remnant_spin = chi_rem_vec(m[big], m[small], spins[0], spins[1])
+            # Aligned runs carry the signed component; isotropic runs the magnitude.
+            chi_new = jnp.linalg.norm(remnant_spin) if self.isotropic else remnant_spin[2]
+            gen_new = jnp.maximum(gen[big], gen[small]) + 1.0
+
+            # Live particles fill slots [0, n). Fill the lower freed slot with the
+            # remnant if kept, and close the gaps with particles from the end.
+            lo, hi = jnp.minimum(i, j), jnp.maximum(i, j)
+
+            def compact(x, new):
+                x = x.at[hi].set(x[n - 1])
+                return jnp.where(kept, x.at[lo].set(new), x.at[lo].set(x[n - 2]))
+
+            e = state["events"]
+            record = dict(
+                m1=m[big], m2=m[small],
+                chi1=chi[big], chi2=chi[small], gen1=gen[big], gen2=gen[small],
+                cos_tilt1=spins[0, 2] / jnp.maximum(jnp.abs(chi[big]), 1e-12),
+                cos_tilt2=spins[1, 2] / jnp.maximum(jnp.abs(chi[small]), 1e-12),
+                age=t, log_w=jnp.log(scale), env_index=0,
+            )
+            out = state["out"]
+            out = MergerAtoms(**{
+                f: getattr(out, f).at[e].set(jnp.where(hit, v, getattr(out, f)[e]))
+                for f, v in record.items()
+            })
+            return dict(
+                key=key, s=s, out=out,
+                n=jnp.where(hit, n - 2 + kept, n),
+                m=jnp.where(hit, compact(m, m_new), m),
+                chi=jnp.where(hit, compact(chi, chi_new), chi),
+                gen=jnp.where(hit, compact(gen, gen_new), gen),
+                m_hi=jnp.where(hit & kept, jnp.maximum(state["m_hi"], m_new), state["m_hi"]),
+                events=e + hit,
+            )
+
+        state = dict(key=k_run, s=jnp.asarray(0.0), n=n0, m=m, chi=chi,
+                     gen=jnp.ones(size), m_hi=m_hi, events=jnp.asarray(0), out=blank)
+        return jax.lax.while_loop(running, attempt, state)["out"]
