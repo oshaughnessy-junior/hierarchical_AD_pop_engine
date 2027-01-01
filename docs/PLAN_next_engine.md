@@ -204,8 +204,25 @@ the clocked reference solver up to 120 km/s. At 213 km/s it fails, because rare 
 black holes should meet partners one at a time and the mean-field equations do not describe
 that. Use the clocked reference solver there, with
 `n_max` of at least 1024: at 213 km/s the default of 256 gives 13.8% of mergers above 60
-solar masses, against 12.7% at 2048. Plan the 500-model grid on this basis, and
-set its size with a small pilot first.
+solar masses, against 12.7% at 2048.
+
+## Grid size, from a pilot
+
+A pilot with 12 models of 4,096 clusters each, on the clocked reference solver with `n_max`
+1024, replaces the 500-model estimate above. One model costs about 350 core seconds.
+
+- **Recommended:** 60 models of 12,000 clusters, about 17 core hours. That supports a
+  quadratic fit in six parameters. The choice is open.
+- **Precision:** expect about 2% on the local share above 60 solar masses when clusters are
+  drawn by escape speed. The pilot, without that, gave 6 to 9%.
+- **What changes between models:** the share with a remnant parent runs from 18 to 26% and
+  the share above 60 solar masses from 1.6 to 2.3%. The total rate moves by under 0.3%.
+- **Main weakness:** 69% of the local rate above 60 solar masses comes from clusters faster
+  than 213 km/s, where nothing is calibrated. Three of the six parameters should vary that
+  physics. Check that fit, and the convergence in `n_max` there, on the first models.
+
+Use the same clusters and seeds in every model. Changing cluster masses, radii or formation
+history needs no new runs.
 
 ## Merge status
 
