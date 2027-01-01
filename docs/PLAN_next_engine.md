@@ -145,8 +145,19 @@ Milestones 1 and 4 can proceed together. Milestone 5 needs 2, 3 and 4.
 
 The timings are from November 2026 fits with the current engine. Banks use synthetic
 environments and carry no event data, so they can run on shared pools. Event tables
-stay on machines cleared for them. Grid-solver run sizes wait for the milestone 2
-timings.
+stay on machines cleared for them.
+
+Solver timings on four CPU cores, isotropic spins, from PR 7:
+
+| Solver | Environments at once | Value | Value and gradient | Peak memory |
+|---|---|---|---|---|
+| New cascade | 1 | 0.03 s | 0.08 s | 0.5 GB |
+| New cascade | 24 | 0.53 s | 1.3 s | 0.8 GB |
+| New cascade | 256 | 5.2 s | 18.5 s | 0.95 GB |
+| Earlier cascade, in a loop | 24 | 1.23 s | 5.8 s | 0.6 GB |
+
+Cost grows in proportion to the number of environments, and memory levels off because
+environments are solved in groups. A GPU timing is still needed.
 
 Bank sizes below come from the light-cone reference solver. The first row is measured
 on four CPU cores. The others are extrapolated.
