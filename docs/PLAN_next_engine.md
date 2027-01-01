@@ -184,15 +184,23 @@ rates by about 1%.
 
 Mergers above 60 solar masses set the size. The test bank has 22,000 effective
 environments for the total local rate but only 93 for that tail. Neither solver has
-exchange interactions in this mode, and the hierarchical shares are not calibrated.
-Merger counts now are: with black holes ejected before they merge included, a fit to 173
-public cluster models ([Zenodo 20739155](https://zenodo.org/records/20739155)) gives
-counts within 30% for 94% of the models that have 20 or more mergers. It covers
-metallicities 0.0002 to 0.025 and initial escape speeds 21 to 213 km/s, with only two
-models above 170 km/s. The share of mergers with a remnant parent is too low (11% against
-17% at 120 km/s), and so is the share above 60 solar masses (7.7% against 14.9% at
-213 km/s). The 500-model grid waits until those shares agree. Above 213 km/s the scalings
-are free parameters with wide priors.
+exchange interactions in this mode, and the cluster scalings had to be calibrated
+against 173 public cluster models ([Zenodo 20739155](https://zenodo.org/records/20739155),
+metallicities 0.0002 to 0.025, initial escape speeds 21 to 213 km/s). Status:
+
+- **Counts:** within 30% for 94% of the models with 20 or more mergers, once black holes
+  ejected before they merge are included. The two largest clusters get 1.5 times too many.
+- **Hierarchical shares:** a pairing law `(m1+m2)^7 q^2` with zero natal spin matches the
+  share with a remnant parent from 85 to 213 km/s, and roughly the share above 60 solar
+  masses (12.2% against 14.9% at 213 km/s). On models not used to choose it, 7 of 8 shares
+  agree within 25%. Loose clusters come out 70% too high.
+- **To vary in the grid:** mass exponent 6 to 8, natal spin, and an upper natal mass that
+  falls with metallicity.
+- **Above 213 km/s:** nothing to calibrate against. The scalings are free parameters with
+  wide priors.
+
+The 500-model grid can be planned on this basis once the new cascade supports the
+calibrated clusters. Its size should be set by a small pilot first.
 
 ## Merge order
 
