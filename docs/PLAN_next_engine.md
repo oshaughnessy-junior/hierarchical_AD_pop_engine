@@ -35,6 +35,11 @@ New branches start from the third row. Pull requests 2, 3 and 4 bring d82632b in
 5. **Pair grids are large.** At the default 96 masses and 32 spins there are 9.4
    million ordered pairs. One double-precision array of that size takes 75 MB, or
    1.8 GB for 24 environments at once.
+6. **Remnant fits need updating.** The aligned-spin recoil coefficient is 6.0e4 km/s,
+   where the published fit has 6.9e3 (arXiv:0904.3541), and `q` multiplies the wrong
+   spin. Equal nonspinning masses radiate 1.7% of their mass, where published fits
+   give about 4.8%. Escape speed acts only through recoil, so this must be settled
+   before any fit to the spread of escape speeds.
 
 ## Design
 
@@ -76,8 +81,9 @@ Only the solver work edits `red_team/backup_particle_mc.py`. Changes to
 
 ## Milestones and how each is accepted
 
-1. **Same answers, explicit settings.** The solver object reproduces the frozen
-   outputs bit for bit at fixed keys.
+1. **Same answers, explicit settings.** With the legacy remnant option, the solver
+   object reproduces the frozen outputs bit for bit at fixed keys. Published fits are
+   the default for new work and are checked against published values.
 2. **Batches of environments.** A batch matches one-at-a-time solves. Time and peak
    memory are reported for 1, 24 and 256 environments.
 3. **Merger ages.** The clocked cascade matches an independent reference solver in
@@ -104,12 +110,13 @@ Milestones 1 and 4 can proceed together. Milestone 5 needs 2, 3 and 4.
 
 ## Compute
 
-| Task | Need |
-|---|---|
-| Milestones 1, 3 and 4 | CPU, small grids |
-| Milestone 2 | One GPU for timing and memory |
-| Milestone 5 | One GPU for the bank, then CPU or GPU for fits |
-| Milestone 6 | The cluster that already holds the event tables |
+| Work | Machine | Why |
+|---|---|---|
+| Tests, contracts, milestones 1, 3 and 4 | Any CPU machine | Small grids |
+| Banks from the particle cascade | Many independent CPU jobs | Its sequential scan gains nothing from a GPU: 1.4 s on an A100 against 1.5 s on two CPU threads |
+| Batched grid solves, milestone 2 | One large-memory GPU | Pair grids are dense and parallel |
+| Fits with event likelihoods, milestone 6 | GPU | The 4D likelihood took 1.7 s on an A100 against 41 s on four CPU cores |
 
-Run sizes wait for the milestone 2 timings. Hosts and queues wait for the
-infrastructure inventory.
+The timings are from November 2026 fits with the current engine. Banks use synthetic
+environments and carry no event data, so they can run on shared pools. Event tables
+stay on machines cleared for them. Run sizes wait for the milestone 2 timings.
