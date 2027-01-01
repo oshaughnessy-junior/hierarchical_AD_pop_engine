@@ -89,12 +89,34 @@ With 1,500 star clusters in common, the two give the same merger rate at z = 0, 
 0.5%, the same rate with a remnant parent to 1.5%, and agree within errors of 5 to 7% for
 parents of generation 3 or higher.
 
+## Solver settings for a bank
+
+One environment with an escape speed of 300 km/s, 20,000 black holes, 91% of them
+merged away by 13.8 Gyr in the mean-field limit. Cost is on 4 CPU cores. The last column is mergers with
+`m1 > 60` per 10,000 black holes; the exact solver gives 16.9 +- 0.2, and that value does
+not change between 256 and 2,048 simulated black holes.
+
+| `n_seed`, `births`, `n_steps` | ms per environment | All mergers vs exact | `m1 > 60` |
+|---|---|---|---|
+| 512, 32, 96 (default) | 16 | within 0.1% at 1000 km/s | 16.4 +- 0.5 |
+| 512, 32, 192 | not timed | not measured | 16.7 +- 0.2 |
+| 256, 16, 96 | 8.5 | within 0.1% | 16.0 +- 0.2 |
+| 128, 8, 48 | 1.5 | -0.1% | 15.5 +- 0.2 |
+| 64, 4, 48 | 0.8 | -0.4% | 14.0 +- 0.2 |
+
+Over a population of clusters, small settings give about 11 times more effective
+environments per core hour for the total rate, but at most 1.5 times more above 60 Msun,
+where the number of sampled heavy mergers is the limit. Use 128, 8, 48 when the total rate
+and generation 2 are the target. Keep 512 seeds when the mass tail is.
+
 ## Limits
 
 - Gradients with respect to natal masses, spins and the pairing kernel need
   `PairFlowSolver`. The reference solver is not differentiable in them.
 - The merger time is the encounter time. There is no gravitational-wave inspiral delay,
   no binary-single exchange and no ejected binaries that merge later.
-- `star_cluster_batch` is a scaling relation. Its `n_relax` must be calibrated against
-  cluster models before its absolute rates or hierarchical fractions mean anything.
+- `star_cluster_batch` is a scaling relation. Calibrate it against
+  cluster models before using absolute rates. `n_relax` sets only when mergers happen.
+  The model has no dynamical ejection of black holes that never merge, so with the default
+  `bh_per_msun`, which counts all black holes formed, it overpredicts the merger count.
 - Each atom is carried at every redshift node, so the cost is atoms times `n_z`.
