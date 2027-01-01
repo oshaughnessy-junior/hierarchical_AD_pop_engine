@@ -47,7 +47,7 @@ def test_two_slot_reaction():
     assert float(_react(o1, o2, 1e9)) == pytest.approx(o2, rel=1e-9)
 
 
-@pytest.mark.parametrize("recoil, v_esc, lost", [("none", 1.0, 1.0), ("legacy", 1e-9, 2.0)])
+@pytest.mark.parametrize("recoil, v_esc, lost", [("none", 1.0, 1.0), ("published", 1e-9, 2.0)])
 def test_flat_kernel_matches_smoluchowski(recoil, v_esc, lost):
     """``dn/dt = -lost/2 * Gamma n^2`` with every remnant kept (1) or ejected (2)."""
     theta = THETA | {"kernel_b": jnp.asarray(0.0)}

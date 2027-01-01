@@ -15,6 +15,7 @@ from hierarchical_ad_pop_engine.response import implicit, scaled  # noqa: E402
 from hierarchical_ad_pop_engine.response.coagulation import build_gaussian_coagulation  # noqa: E402
 from hierarchical_ad_pop_engine.spin_orientation import Aligned, Fisher, Isotropic  # noqa: E402
 
+LEGACY = {"recoil": "legacy"}
 GRID = BinaryGrid.default(m_min=5.0, m_max=200.0, n_m=24, n_chi=8)
 
 
@@ -41,7 +42,7 @@ def test_gain_and_loss_match_the_pair_scan(orientation, kind):
     r = _response(orientation, kind)
     # Random density, empty above node 12 so that every remnant stays on the grid.
     N = jnp.asarray(np.random.default_rng(0).random((24, 8))).at[12:].set(0.0)
-    tables = scaled.build_pair_tables(GRID, 300.0, orientation, retention_kind=kind)
+    tables = scaled.build_pair_tables(GRID, 300.0, orientation, retention_kind=kind, **LEGACY)
     p = scaled.make_problem(r, 1.0, tables, legacy_edges=True)
     gain = implicit.gain_density(N, log_pairing_kernel_grid(GRID.m, **r.kernel_params), r, 300.0)
     loss = implicit.loss_density(N, r, jnp.asarray(300.0))
@@ -57,7 +58,9 @@ def test_gain_and_loss_match_the_pair_scan(orientation, kind):
 def test_fixed_point_matches_picard_with_legacy_edges():
     r = _response()
     old = implicit.solve_implicit_fixed_point(r, jnp.asarray(1e3), epsilon=1.0, tol=1e-11)
-    new = scaled.solve_scaled_fixed_point(r, 1e3, epsilon=1.0, tol=1e-12, legacy_edges=True)
+    new = scaled.solve_scaled_fixed_point(
+        r, 1e3, epsilon=1.0, tol=1e-12, legacy_edges=True, **LEGACY
+    )
     np.testing.assert_allclose(new.N[:-1], old.N[:-1], atol=1e-8 * float(old.N.max()))
 
 
@@ -82,13 +85,14 @@ def test_gradients_match_finite_differences():
         t = scaled.build_pair_tables(GRID, x[3], iso, shift_range=shift)
         r = _response(iso, mu=x[0], b=x[1])
         s = scaled.solve_scaled_fixed_point(
-            r, x[3], epsilon=x[2], tables=t, tol=1e-12, adjoint_tol=1e-11
+            r, x[3], epsilon=x[2], tables=t, tol=1e-13, adjoint_tol=1e-12
         )
         return jnp.sum(jnp.where(GRID.m > 18, 1.0, 0.0)[:, None] * s.N)
 
     f = jax.jit(f)
     x = jnp.asarray([12.0, 2.0, 3.0, 300.0])
-    step = jnp.asarray([1e-4, 1e-4, 1e-4, 1e-2])
+    # Retention averaged over the phase has square-root edges in v_esc, so its step is small.
+    step = jnp.asarray([1e-4, 1e-4, 1e-4, 1e-4])
     fd = [(f(x.at[i].add(h)) - f(x.at[i].add(-h))) / (2 * h) for i, h in enumerate(step)]
     np.testing.assert_allclose(jax.jit(jax.grad(f))(x), jnp.asarray(fd), rtol=1e-5)
 
@@ -104,3 +108,10 @@ def test_rejects_a_grid_that_is_not_log_uniform():
     m = jnp.linspace(5.0, 200.0, 24)
     with pytest.raises(ValueError, match="log m"):
         scaled.build_pair_tables(BinaryGrid(m=m, chi=GRID.chi, log_m=jnp.log(m)), 300.0)
+
+
+def test_no_ejection_ignores_the_escape_speed():
+    iso = Isotropic.default()
+    a, b = (scaled.build_pair_tables(GRID, v, iso, recoil="none") for v in (1.0, 1e3))
+    np.testing.assert_allclose(a.retain, 1.0, rtol=1e-12)
+    np.testing.assert_array_equal(a.remnant, b.remnant)

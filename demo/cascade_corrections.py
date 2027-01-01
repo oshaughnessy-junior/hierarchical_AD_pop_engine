@@ -1,10 +1,13 @@
 """Before/after tables for the corrections to the merger cascade.
 
-    PYTHONPATH=src:. python demo/cascade_corrections.py
+    PYTHONPATH=src:. python demo/cascade_corrections.py recoil|weighting
 
-Compares the old and new cascades
-with a direct simulation of individual black holes, with every remnant kept, so that only the pair weighting differs.
+``recoil`` changes the remnant kicks in the new cascade. ``weighting`` compares the old
+and new cascades with a direct simulation of individual black holes, with every remnant
+kept, so that only the pair weighting differs.
 """
+
+import sys
 
 import jax
 import jax.numpy as jnp
@@ -14,6 +17,7 @@ jax.config.update("jax_enable_x64", True)
 
 from hierarchical_ad_pop_engine.cascade.pair_flow import PairFlowSolver  # noqa: E402
 from hierarchical_ad_pop_engine.contracts import EnvBatch  # noqa: E402
+from hierarchical_ad_pop_engine.spin_orientation import Isotropic  # noqa: E402
 
 THETA = dict(
     mu=20.0, sigma=10.0, m_min=5.0, m_max=70.0, chi_loc=0.0, chi_scale=0.1,
@@ -31,6 +35,23 @@ def env(v_esc, n_bh=200.0, rate=2e-3):
 def summary(w, gen, m1):
     """Fraction of mergers by highest generation, and above 60 solar masses."""
     return [w[gen == 2].sum() / w.sum(), w[gen >= 3].sum() / w.sum(), w[m1 > 60].sum() / w.sum()]
+
+
+def remnant_fits(rows):
+    print("v_esc [km/s] | fits | mergers per environment | gen 2 | gen >=3 | m1 > 60")
+    for v_esc in (100.0, 300.0, 1000.0, None):
+        for label, recoil in rows:
+            if v_esc is None:
+                recoil = "none"
+            solver = PairFlowSolver(
+                orientation=Isotropic.default(), recoil=recoil
+            )
+            a = jax.jit(solver.solve)(THETA, env(v_esc or 1.0), jax.random.PRNGKey(0))
+            w = np.exp(a.log_w)
+            out = summary(w, np.maximum(a.gen1, a.gen2), np.asarray(a.m1))
+            name = "no ejection" if v_esc is None else f"{v_esc:.0f}"
+            cells = " | ".join(f"{x:.4f}" for x in out)
+            print(f"{name} | {label} | {w.sum() / N_ENV:.1f} | {cells}")
 
 
 def direct(rng, n, depletion):
@@ -93,4 +114,9 @@ def weighting(n=1000):
 
 
 if __name__ == "__main__":
-    weighting()
+    kind = sys.argv[1]
+    if kind == "recoil":
+        rows = [("old kicks", "legacy"), ("published kicks", "published")]
+        remnant_fits(rows)
+    else:
+        weighting()

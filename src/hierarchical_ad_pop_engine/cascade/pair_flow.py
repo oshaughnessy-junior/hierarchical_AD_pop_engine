@@ -40,6 +40,7 @@ from jax.scipy.stats import norm
 from ..contracts import EnvBatch, MergerAtoms
 from ..remnants.kick_vector import v_kick_vec
 from ..remnants.mass import M_rem
+from ..remnants.published import recoil_components, retention_probability
 from ..remnants.spin_vector import chi_rem_vec
 from .settings import CascadeSettings, kernel_K
 
@@ -108,9 +109,9 @@ class PairFlowSolver(eqx.Module):
     births: int = eqx.field(static=True, default=32)
     #: Spin-orientation model, or None for aligned spins.
     orientation: Optional[eqx.Module] = None
-    #: "legacy" for the kicks of the earlier cascade, or "none" to keep every remnant
-    #: whatever ``v_esc`` is.
-    recoil: str = eqx.field(static=True, default="legacy")
+    #: "published" or "legacy" (see :mod:`..remnants.published`), or "none" to keep every
+    #: remnant whatever ``v_esc`` is.
+    recoil: str = eqx.field(static=True, default="published")
     #: Only the single-kernel options are supported.
     settings: CascadeSettings = CascadeSettings()
     #: Use the same random numbers in every environment. Results are then smooth
@@ -118,8 +119,8 @@ class PairFlowSolver(eqx.Module):
     common_draws: bool = eqx.field(static=True, default=False)
 
     def __check_init__(self):
-        if self.recoil not in ("legacy", "none"):
-            raise ValueError("recoil must be 'legacy' or 'none'")
+        if self.recoil not in ("published", "legacy", "none"):
+            raise ValueError("recoil must be 'published', 'legacy' or 'none'")
         s = self.settings
         if s.exchange_mode or s.sumk_on or s.driven_mode or s.kernel_2g_on or s.segregation_n:
             raise NotImplementedError(
@@ -171,6 +172,7 @@ class PairFlowSolver(eqx.Module):
 
     def _remnant(self, m1, m2, c1, c2, tilt, v_esc):
         """Remnant mass, spin magnitude and retained fraction; ``m1 >= m2``."""
+        q = m2 / m1
         zero = jnp.zeros_like(m1)
         if tilt is None:
             s1, s2 = (zero, zero, c1), (zero, zero, c2)
@@ -183,6 +185,8 @@ class PairFlowSolver(eqx.Module):
         mass = M_rem(m1, m2, s1[2], s2[2])
         if self.recoil == "none":
             keep = jnp.ones_like(mass)
+        elif self.recoil == "published":
+            keep = retention_probability(*recoil_components(q, s1, s2), v_esc)
         else:
             kick = v_kick_vec(m1, m2, v1, v2)
             if tilt is not None or self.settings.retain_soft:
