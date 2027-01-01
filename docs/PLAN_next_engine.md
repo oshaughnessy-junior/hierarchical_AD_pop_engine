@@ -171,8 +171,12 @@ extrapolated from small runs.
 For 500 population models that is about 150 core hours with the reference solver and
 5,000 with the new cascade. Use the reference solver for banks unless gradients in
 natal or kernel parameters are needed. The new cascade stores 3,072 mergers per
-environment by default. Fewer per environment may be enough when a bank has many
-environments, and that should be tested before any large run.
+environment by default.
+
+Smaller settings of the new cascade (128 slots, 8 births, 48 steps) give about 11 times
+more effective environments per core hour for total rates, with 0.1% bias. They are not
+safe for heavy mergers: above 60 solar masses at 300 km/s they come out about 8% low, and
+256 slots about 5% low. Use them for totals and keep 512 slots for the heavy tail.
 
 Each job thins its own part of a bank before returning it. In a test on 1.8 million
 mergers, keeping 5.5% left at least 96% of the effective environments and changed
@@ -180,8 +184,10 @@ rates by about 1%.
 
 Mergers above 60 solar masses set the size. The test bank has 22,000 effective
 environments for the total local rate but only 93 for that tail. Neither solver has
-exchange interactions in this mode, and the cluster scalings are not calibrated. The
-500-model grid waits for that calibration.
+exchange interactions in this mode, and the cluster scalings are not calibrated. A
+first comparison with eight public cluster models gives 2.7 times too many mergers,
+partly because black holes ejected before they merge are not modelled. The 500-model grid
+waits for that calibration.
 
 ## Merge order
 
