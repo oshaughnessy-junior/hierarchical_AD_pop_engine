@@ -428,3 +428,24 @@ def test_production_solver_matches_the_clocked_solver_on_cmc_clusters():
                                         orientation=Isotropic.default(), mass_bins=16), 16)
     exact, exact_err = run(ClockedCoagulation(n_max=1024), 48)
     assert np.all(np.abs(flow - exact) < 4 * np.hypot(flow_err, exact_err) + 0.01 * exact)
+
+
+def test_unsupported_nodes_do_not_poison_likelihood_gradient():
+    env = make_env([100.])
+    atoms = make_atoms([0.], [0.])
+
+    def likelihood(x):
+        def like(a, z):
+            return jnp.where(z < 1, x, -jnp.inf) * jnp.ones((1, 1))
+
+        return LightCone(ConstantRate(0.)).log_likelihood(atoms, env, like)
+
+    assert float(jax.grad(likelihood)(0.)) == pytest.approx(1.)
+
+
+def test_no_delay_respects_formation_start_and_empty_catalog():
+    cone = LightCone(ConstantRate(0.), delays=False, z_start=1.)
+    env = make_env([100.])
+    assert jnp.isneginf(cone.log_rate(make_atoms([0.], [0.]), env, 2.)).all()
+    catalog = draw_catalog(cone, make_atoms([], []), env, seed=0)
+    assert all(len(x) == 0 for x in catalog.values())

@@ -74,7 +74,7 @@ class LightCone(eqx.Module):
         """
         z = jnp.broadcast_to(z, atoms.age.shape)
         if not self.delays:
-            return z, jnp.ones(z.shape, bool)
+            return z, z <= self.z_start
         t_form = self.cosmology.age(z) - atoms.age
         ok = t_form >= self.cosmology.age(jnp.asarray(self.z_start))
         z_form = self.cosmology.z_at_age(jnp.where(ok, t_form, 1.0))
@@ -150,7 +150,12 @@ class LightCone(eqx.Module):
             log_n = self.log_detector_density(atoms, env, z) + jnp.log(w * t_obs)
             n = jnp.exp(log_n)
             mu = jnp.sum(n if pdet is None else n * pdet(atoms, z))
-            return mu, jax.nn.logsumexp(event_log_like(atoms, z) + log_n, axis=-1)
+            # An event can have no support at a node even when its integral
+            # is positive. Avoid differentiating logsumexp of all -inf.
+            terms = event_log_like(atoms, z) + log_n
+            empty = jnp.all(jnp.isneginf(terms), axis=-1)
+            safe = jnp.where(empty[..., None], 0.0, terms)
+            return mu, jnp.where(empty, -jnp.inf, jax.nn.logsumexp(safe, axis=-1))
 
         mu, log_i = jax.lax.map(at, self.nodes())
         return jnp.sum(jax.nn.logsumexp(log_i, axis=0)) - jnp.sum(mu)

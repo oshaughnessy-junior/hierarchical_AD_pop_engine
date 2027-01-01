@@ -54,3 +54,12 @@ def test_padding_keeps_gradients_finite():
         return jax.nn.logsumexp(a.log_w + jnp.log(scale * a.m1))
 
     assert jnp.isclose(jax.grad(total)(1.0), 1.0)
+
+
+def test_environment_indices_and_batch_shape():
+    a = _atoms()
+    with pytest.raises(ValueError, match="integer"):
+        check_atoms(replace(a, env_index=a.env_index + 0.5), _env())
+    for malformed in (jax.tree.map(lambda x: x.T, a), jax.tree.map(lambda x: x[..., None], a)):
+        with pytest.raises(ValueError, match="atom arrays"):
+            check_atoms(malformed, _env())

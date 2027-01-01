@@ -329,6 +329,18 @@ def test_fisher_tilts():
     assert float(atoms.cos_tilt2.mean()) == pytest.approx(expected, abs=0.02)
 
 
+@pytest.mark.parametrize("depletion", [None, 0.5])
+def test_dormant_environment(depletion):
+    solver = PairFlowSolver(n_seed=32, n_steps=4, births=4, depletion=depletion)
+    env = _env(100., rate=0.)
+    a, report = solver.solve_with_report(THETA | {"m_min": 5}, env, KEY)
+    check_atoms(a, env)
+    assert np.all(np.isneginf(a.log_w))
+    np.testing.assert_allclose(report.n_left, env.n_bh)
+    assert not report.max_capped.any()
+    assert np.any(np.asarray(a.m1) % 1 != 0)
+
+
 def _with(env, **extras):
     return dataclasses.replace(env, extras={k: v * jnp.ones(env.size) for k, v in extras.items()})
 
@@ -399,3 +411,13 @@ def test_partners_by_mass_bin_change_no_average():
     a, b = parts
     err = np.hypot(a.std(0), b.std(0)) / 16
     assert np.all(np.abs(a.mean(0) - b.mean(0)) < 4 * err + 0.01 * a.mean(0))
+
+
+def test_fixed_event_rate_without_eligible_pairs():
+    env = _with(_env(100.), event_rate=0.4)
+    solver = PairFlowSolver(n_seed=32, n_steps=4, births=4, mass_bins=4,
+                            pairing=lambda theta, big, small: jnp.zeros_like(big))
+    atoms, report = solver.solve_with_report(THETA, env, KEY)
+    check_atoms(atoms, env)
+    np.testing.assert_allclose(report.n_left, env.n_bh)
+    assert np.all(np.isneginf(atoms.log_w))

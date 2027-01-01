@@ -41,7 +41,7 @@ class ThinCheck(NamedTuple):
     """One entry per merger class and redshift, classes in the order of :data:`CLASSES`."""
 
     ratio: np.ndarray  # thinned rate over full rate
-    error: np.ndarray  # expected standard deviation of the ratio, from the survivors
+    error: np.ndarray  # independent-sampling estimate, ignores systematic sampling covariance
     ess_ratio: np.ndarray  # effective environments, thinned over full
 
 
@@ -63,14 +63,24 @@ def _inclusion(v: np.ndarray, target: float, floor: float) -> np.ndarray:
     positive = v[v > 0]
     if positive.size == 0:
         return np.full(v.size, target / v.size)
-    low, high = np.log(floor / v.max()) - 1.0, np.log(1.0 / positive.min()) + 1.0
+    # Distribute spare budget over zero-reference atoms once all positive
+    # entries are certain. They can matter for other histories.
+    if target >= positive.size + floor * (v.size - positive.size):
+        return np.where(v > 0, 1.0, (target - positive.size) / (v.size - positive.size))
+    log_v = np.full(v.shape, -np.inf)
+    np.log(v, out=log_v, where=v > 0)
+    low, high = np.log(floor) - np.log(v.max()) - 1.0, -np.log(positive.min()) + 1.0
+
+    def probabilities(log_scale):
+        return np.exp(np.clip(log_scale + log_v, np.log(floor), 0.0))
+
     for _ in range(80):
         mid = 0.5 * (low + high)
-        if np.sum(np.clip(np.exp(mid) * v, floor, 1.0)) < target:
+        if np.sum(probabilities(mid)) < target:
             low = mid
         else:
             high = mid
-    return np.clip(np.exp(high) * v, floor, 1.0)
+    return probabilities(high)
 
 
 def _shares(sizes: np.ndarray, total: float) -> np.ndarray:
@@ -111,6 +121,8 @@ def thin(
     Choose ``references`` to span the populations you will compare. ``env`` must be kept
     whole, including environments left without mergers, since it normalises the rates.
     """
+    if n_bins < 1 or n_keep < 0:
+        raise ValueError("n_bins must be positive and n_keep nonnegative")
     if not references:
         raise ValueError("give at least one reference population")
     if not 0.0 < floor <= 1.0:

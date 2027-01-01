@@ -145,19 +145,64 @@ Milestones 1 and 4 can proceed together. Milestone 5 needs 2, 3 and 4.
 
 The timings are from November 2026 fits with the current engine. Banks use synthetic
 environments and carry no event data, so they can run on shared pools. Event tables
-stay on machines cleared for them. Grid-solver run sizes wait for the milestone 2
-timings.
+stay on machines cleared for them.
 
-Bank sizes below come from the light-cone reference solver. The first row is measured
-on four CPU cores. The others are extrapolated.
+Solver timings on four CPU cores, isotropic spins, from PR 7:
 
-| Bank | Environments | Mergers | Cost | Size |
+| Solver | Environments at once | Value | Value and gradient | Peak memory |
 |---|---|---|---|---|
-| Test | 30,000 | 1.7 million | 18 s | 75 MB |
-| One population model | 300,000 | 17 million | 3 to 5 min | 0.75 GB |
-| 500 population models | 300,000 each | 17 million each | 150 core hours | 400 GB before thinning |
+| New cascade | 1 | 0.03 s | 0.08 s | 0.5 GB |
+| New cascade | 24 | 0.53 s | 1.3 s | 0.8 GB |
+| New cascade | 256 | 5.2 s | 18.5 s | 0.95 GB |
+| Earlier cascade, in a loop | 24 | 1.23 s | 5.8 s | 0.6 GB |
+
+Cost grows in proportion to the number of environments, and memory levels off because
+environments are solved in groups. A GPU timing is still needed.
+
+Bank sizes on four CPU cores. Only the first row is measured in full. The others are
+extrapolated from small runs.
+
+| Bank | Solver | Environments | Mergers stored | Time | Size |
+|---|---|---|---|---|---|
+| Test | Clocked reference | 30,000 | 1.7 million | 18 s | 75 MB |
+| One population model | Clocked reference | 300,000 | 17 million | 3 to 5 min | 0.75 GB |
+| One population model | New cascade | 300,000 | 920 million | 2.5 h | 40 GB, or 2 GB thinned |
+
+For 500 population models that is about 150 core hours with the reference solver and
+5,000 with the new cascade. Use the reference solver for banks unless gradients in
+natal or kernel parameters are needed. The new cascade stores 3,072 mergers per
+environment by default.
+
+Smaller settings of the new cascade (128 slots, 8 births, 48 steps) give about 11 times
+more effective environments per core hour for total rates, with 0.1% bias. They are not
+safe for heavy mergers: above 60 solar masses at 300 km/s they come out about 8% low, and
+256 slots about 5% low. Use them for totals and keep 512 slots for the heavy tail.
+
+Each job thins its own part of a bank before returning it. In a test on 1.8 million
+mergers, keeping 5.5% left at least 96% of the effective environments and changed
+rates by about 1%.
 
 Mergers above 60 solar masses set the size. The test bank has 22,000 effective
-environments for the total local rate but only 93 for that tail. The reference solver
-has no exchange interactions and its cluster scalings are not calibrated. The
-500-model grid waits for both.
+environments for the total local rate but only 93 for that tail. Neither solver has
+exchange interactions in this mode, and the cluster scalings had to be calibrated
+against 173 public cluster models ([Zenodo 20739155](https://zenodo.org/records/20739155),
+metallicities 0.0002 to 0.025, initial escape speeds 21 to 213 km/s). Status:
+
+- **Counts:** within 30% for 94% of the models with 20 or more mergers, once black holes
+  ejected before they merge are included. The two largest clusters get 1.5 times too many.
+- **Hierarchical shares:** a pairing law `(m1+m2)^7 q^2` with zero natal spin matches the
+  share with a remnant parent from 85 to 213 km/s, and roughly the share above 60 solar
+  masses (12.2% against 14.9% at 213 km/s). On models not used to choose it, 7 of 8 shares
+  agree within 25%. Loose clusters come out 70% too high.
+- **To vary in the grid:** mass exponent 6 to 8, natal spin, and an upper natal mass that
+  falls with metallicity.
+- **Above 213 km/s:** nothing to calibrate against. The scalings are free parameters with
+  wide priors.
+
+The 500-model grid can be planned on this basis once the new cascade supports the
+calibrated clusters. Its size should be set by a small pilot first.
+
+## Merge order
+
+PR 5 (this plan), then PR 7 (solvers), then PR 6 (light cone). PRs 2, 3 and 4 carry the
+base underneath them into `main`.

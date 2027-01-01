@@ -102,3 +102,14 @@ def test_gradient_through_survivors_treats_inclusion_as_constant(bank):
 
     numeric = (rate(1e-5) - rate(-1e-5)) / 2e-5
     assert float(jax.grad(rate)(0.0)) == pytest.approx(float(numeric), rel=1e-6)
+
+
+def test_extreme_and_zero_reference_shares():
+    from hierarchical_ad_pop_engine.lightcone.thin import _inclusion
+
+    v = np.array([1., 1e-320, 0., 0.])
+    for budget in (1.5, 3.):
+        with np.errstate(over="raise", invalid="raise"):
+            p = _inclusion(v, budget, 0.01)
+        assert p.sum() == pytest.approx(budget)
+        assert np.all((p >= 0.01) & (p <= 1.))

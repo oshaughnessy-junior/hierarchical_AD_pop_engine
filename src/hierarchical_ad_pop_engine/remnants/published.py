@@ -30,7 +30,11 @@ def radiated_fraction(q: Array, chi_heavy_z: Array, chi_light_z: Array) -> Array
     z2 = jnp.sqrt(3 * x**2 + z1**2)
     # The root vanishes at x = 0, where sign(x) * root is smooth; keep its slope finite.
     root = jnp.sqrt(jnp.maximum((3 - z1) * (3 + z1 + 2 * z2), 1e-24))
-    r_isco = 3 + z2 - jnp.sign(x) * root
+    # The signed root loses its derivative at zero and precision nearby.
+    r_isco = jnp.where(
+        jnp.abs(x) < 1e-3, 6 - jnp.sqrt(32 / 3) * x - 7 / 18 * x**2,
+        3 + z2 - jnp.sign(x) * root,
+    )
     e_isco = jnp.sqrt(1 - 2 / (3 * r_isco))
     p0, p1 = 0.04827, 0.01707
     return eta * (1 - e_isco) + 4 * eta**2 * (4 * p0 + 16 * p1 * x * (x + 1) + e_isco - 1)
