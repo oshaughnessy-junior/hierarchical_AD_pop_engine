@@ -157,24 +157,32 @@ def cmc_cluster_batch(
     r_half: Array,
     log_q: Array,
     *,
+    metallicity: Array | float = 2e-3,
     mean_kernel: float = 1.0,
     bh_per_msun: float = 1.98e-3,
     removal: float = 0.151,
-    lost_per_merger: float = 6.63,
-    lost_slope: float = -1.16,
-    inside: float = 0.475,
+    lost_per_merger: float = 7.12,
+    lost_slope: float = -1.02,
+    lost_metallicity: float = 0.061,
+    inside: float = 0.493,
+    inside_speed: float = 200.0,
+    inside_power: float = 7.8,
     zeta: float = 0.085,
     extras: dict[str, Array] | None = None,
 ) -> EnvBatch:
     """Star clusters that also eject black holes unmerged, fitted to CMC clusters.
 
     The number of black holes falls as ``dN/dt = -removal * N / t_rh(t)``, and one merger
-    happens for every ``lost_per_merger * (v_esc / 100 km/s)^lost_slope`` black holes
-    removed. The defaults are fitted to merger times and black-hole counts of 8 models of
-    the CMC Cluster Catalog (Kremer et al. 2020, arXiv:1911.00018). They cover **only
-    metallicity 0.0002, masses 1.2e5 to 9.7e5 Msun and escape speeds 42 to 121 km/s**.
-    Anything else, including the dense clusters that make most mergers above 60 Msun, is
-    an extrapolation. See ``docs/LIGHTCONE.md`` for the quality of the fit.
+    happens for every ``lost_per_merger * (v_esc / 100 km/s)^lost_slope *
+    (metallicity / 2e-4)^lost_metallicity`` black holes removed. A merger happens inside
+    the cluster with probability ``1 - (1 - inside) / (1 + (v_esc / inside_speed)^
+    inside_power)``.
+
+    The defaults are fitted to public CMC merger lists (doi:10.5281/zenodo.20739155) and
+    cover metallicities 0.0002 to 0.025, 2e5 to 1e7 initial stars and escape speeds 21 to
+    213 km/s. **Only two models lie above 170 km/s**, and the fit gives 1.5 times too many
+    mergers there. Anything faster is an extrapolation: treat these constants as free
+    parameters with wide priors. See ``docs/LIGHTCONE.md``.
 
     ``mean_kernel`` is the mean of ``K(m1, m2)`` over random natal pairs. Rates are divided
     by it, so the fitted rates hold for any pairing kernel. Use a solver that reads
@@ -183,13 +191,16 @@ def cmc_cluster_batch(
     env = star_cluster_batch(
         mass, r_half, log_q, bh_per_msun=bh_per_msun, zeta=zeta, extras=extras
     )
+    full = jnp.ones_like(env.v_esc)
+    metallicity = metallicity * full
     # A merger by itself removes one black hole if the remnant stays and two if not.
     alone = 1.5
-    lost = jnp.maximum(lost_per_merger * (env.v_esc / 100.0) ** lost_slope, alone)
-    full = jnp.ones_like(lost)
+    lost = lost_per_merger * (env.v_esc / 100.0) ** lost_slope
+    lost = jnp.maximum(lost * (metallicity / 2e-4) ** lost_metallicity, alone)
     rate = 2.0 * removal / (env.n_bh * env.extras["t_rh"] * lost * mean_kernel)
+    outside = (1.0 - inside) / (1.0 + (env.v_esc / inside_speed) ** inside_power)
     return EnvBatch(
         v_esc=env.v_esc, n_bh=env.n_bh, log_rate_const=jnp.log(rate), log_q=log_q,
-        extras={**env.extras, "loss_per_merger": lost - alone, "steady": full,
-                "inside": inside * full},
+        extras={**env.extras, "metallicity": metallicity, "loss_per_merger": lost - alone,
+                "steady": full, "inside": 1.0 - outside},
     )

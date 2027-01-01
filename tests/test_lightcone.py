@@ -384,6 +384,17 @@ def test_cmc_cluster_batch_counts():
     assert np.exp(atoms.log_w).sum(1).mean() == pytest.approx(expected, rel=0.1)
 
 
+def test_cmc_merger_totals():
+    # Mean number of mergers in public CMC models (doi:10.5281/zenodo.20739155) with
+    # Z <= 0.002, from the mean-field solution of the fitted model.
+    stars = jnp.array([8e5, 1.6e6, 3.2e6])
+    env = cmc_cluster_batch(0.603 * stars, jnp.full(3, 0.82), jnp.zeros(3), metallicity=6e-4)
+    t_exp = env.extras["t_expand"]
+    left = jnp.exp(-0.151 * t_exp * jnp.log1p(13.8 / t_exp) / env.extras["t_rh"])
+    total = env.n_bh * (1 - left) / (env.extras["loss_per_merger"] + 1.5)
+    np.testing.assert_allclose(total, [107, 284, 723], rtol=0.2)
+
+
 def test_production_solver_refuses_a_loss_it_does_not_model():
     env = cmc_cluster_batch(jnp.full(1, 5e5), jnp.ones(1), jnp.zeros(1))
     with pytest.raises(NotImplementedError, match="loss_per_merger"):
