@@ -14,9 +14,9 @@ Three optional entries of ``extras`` describe black holes that leave without mer
 * ``loss_per_merger``: mean number of black holes ejected unmerged for each merger. An
   encounter then ends in the ejection of its lighter member, as in binary-single
   encounters, with probability ``loss / (1 + loss)``. The merger rate at a given pool is unchanged.
-* ``steady``: where 1, the pair rate is multiplied by ``N(0) / N(t)``, so each black hole
-  meets others at a rate that does not fall as the pool empties. This is what a cluster
-  core that supplies a fixed heat flux does. Where 0, encounters are two-body.
+* ``event_rate``: encounters per Gyr per black hole still present, in place of the
+  two-body rate. The kernel then decides only which pair meets, and ``log_rate_const`` is
+  ignored. This is what a cluster core that supplies a fixed heat flux does.
 * ``inside``: probability that a merger happens in the cluster. A binary that merges after
   it was ejected leaves no remnant behind. Its merger is dated at the ejection.
 
@@ -53,6 +53,10 @@ def power_law_natal(theta: dict, extras: dict, key: Array, n: int) -> tuple[Arra
     u = jax.random.uniform(k_m, (n,))
     m = lo * jnp.exp(jnp.log1p(u * jnp.expm1(p * jnp.log(hi / lo))) / p)
     return m, theta["chi_max"] * jax.random.uniform(k_chi, (n,))
+
+
+#: Mass bins of the table that proposes pairs.
+N_BINS = 64
 
 
 class ClockedCoagulation(eqx.Module):
@@ -105,12 +109,11 @@ class ClockedCoagulation(eqx.Module):
         # Work in the operational time s with ds = dt/tau, where the rate is constant.
         t_exp = extras.get("t_expand")
         loss = jnp.asarray(extras.get("loss_per_merger", 0.0))
-        steady = jnp.asarray(extras.get("steady", 0.0))
+        event_rate = extras.get("event_rate")
         inside = jnp.asarray(extras.get("inside", 1.0))
         s_max = self.t_max if t_exp is None else t_exp * jnp.log1p(self.t_max / t_exp)
         active = jnp.arange(size) < n0
         m_lo = jnp.min(jnp.where(active, m, jnp.inf))
-        m_hi = jnp.max(jnp.where(active, m, 0.0))
 
         blank = MergerAtoms(
             **{f: jnp.zeros(size - 1) for f in ("chi1", "chi2", "gen1", "gen2", "age")},
@@ -120,28 +123,61 @@ class ClockedCoagulation(eqx.Module):
             cos_tilt1=jnp.zeros(size - 1), cos_tilt2=jnp.zeros(size - 1),
         )
 
-        def log_k_max(m_hi):
-            # Bound over the pool: the mass factor peaks at an extreme total mass and
-            # the mass-ratio factor at q = 1 or at the most unequal pair.
-            return (jnp.maximum(a * jnp.log(2.0 * m_hi), a * jnp.log(2.0 * m_lo))
-                    + jnp.maximum(0.0, b * jnp.log(m_lo / m_hi)))
+        # Pairs are drawn from a table of mass bins that bounds the kernel, then accepted
+        # in proportion to it. The bound is tight, so steep kernels stay cheap.
+        total_mass = jnp.sum(jnp.where(active, m, 0.0))
+        bin_width = jnp.log(1.001 * total_mass / m_lo) / N_BINS
+        low = m_lo * jnp.exp(bin_width * jnp.arange(N_BINS)) * (1.0 - 1e-4)
+        high = low * jnp.exp(bin_width) * (1.0 + 2e-4)
+        edge = jnp.where(a < 0, low, high)
+        light = jnp.minimum(jnp.arange(N_BINS)[:, None], jnp.arange(N_BINS))
+        heavy = jnp.maximum(jnp.arange(N_BINS)[:, None], jnp.arange(N_BINS))
+        q_bound = jnp.where(b < 0, low[light] / high[heavy],
+                            jnp.minimum(high[light] / low[heavy], 1.0))
+        log_table = a * jnp.log(edge[:, None] + edge) + b * jnp.log(q_bound)
+
+        def mass_bin(m):
+            index = jnp.floor(jnp.log(m / m_lo) / bin_width)
+            return jnp.clip(index, 0, N_BINS - 1).astype(int)
 
         def running(state):
             return (state["n"] >= 2) & (state["s"] < s_max)
 
         def attempt(state):
-            keys = jax.random.split(state["key"], 9)
-            key, k_s, k_i, k_j, k_u, k_spin, k_phase, k_loss, k_in = keys
+            keys = jax.random.split(state["key"], 8)
+            key, k_s, k_i, k_u, k_spin, k_phase, k_loss, k_in = keys
             n, m, chi, gen = state["n"], state["m"], state["chi"], state["gen"]
-            log_kmax = log_k_max(state["m_hi"])
-            total = 0.5 * rate_const * jnp.exp(log_kmax) * n * (n - 1.0) * (1.0 + loss)
-            total = total * jnp.where(steady > 0, n0 / n, 1.0)
-            s = state["s"] + jax.random.exponential(k_s) / total
-            i = jax.random.randint(k_i, (), 0, n)
-            j = jax.random.randint(k_j, (), 0, n - 1)
-            j = jnp.where(j >= i, j + 1, j)
-            log_k = log_pairing_kernel(m[i], m[j], a, b)
-            hit = (jnp.log(jax.random.uniform(k_u)) < log_k - log_kmax) & (s < s_max)
+            bins = jnp.where(jnp.arange(size) < n, state["bin"], N_BINS)
+            count = jnp.zeros(N_BINS + 1).at[bins].add(1.0)[:N_BINS]
+            # Ordered pairs of different black holes in each pair of bins.
+            pairs = count[:, None] * (count - jnp.eye(N_BINS))
+            log_weight = log_table + jnp.log(pairs)
+            log_top = jnp.max(log_weight)
+            summed = jnp.cumsum(jnp.exp(log_weight - log_top).ravel())
+            k_cell, k_first, k_second = jax.random.split(k_i, 3)
+            cell = jnp.searchsorted(summed, jax.random.uniform(k_cell) * summed[-1],
+                                    side="right")
+            first, second = jnp.divmod(jnp.minimum(cell, N_BINS**2 - 1), N_BINS)
+
+            def place(which, rank):
+                return jnp.minimum(jnp.searchsorted(jnp.cumsum(bins == which), rank), n - 1)
+
+            # Ranks within each bin. In a shared bin the second skips the first.
+            most = jnp.maximum(count[jnp.stack([first, second])].astype(int), 1)
+            rank1 = jax.random.randint(k_first, (), 1, most[0] + 1)
+            same = first == second
+            rank2 = jax.random.randint(k_second, (), 1, jnp.maximum(most[1] - same, 1) + 1)
+            rank2 = rank2 + (same & (rank2 >= rank1))
+            i, j = place(first, rank1), place(second, rank2)
+            log_k = log_pairing_kernel(m[i], m[j], a, b) - log_table[first, second]
+            accept = jnp.log(jax.random.uniform(k_u)) < log_k
+            if event_rate is None:
+                total = 0.5 * rate_const * jnp.exp(log_top) * summed[-1] * (1.0 + loss)
+                s = state["s"] + jax.random.exponential(k_s) / total
+            else:
+                wait = jax.random.exponential(k_s) / (event_rate * n)
+                s = state["s"] + jnp.where(accept, wait, 0.0)
+            hit = accept & (s < s_max)
             merged = hit & (jax.random.uniform(k_loss) * (1.0 + loss) < 1.0)
 
             # Heavier black hole first, as the remnant fits require.
@@ -193,10 +229,10 @@ class ClockedCoagulation(eqx.Module):
                 m=advance(m, m_new),
                 chi=advance(chi, chi_new),
                 gen=advance(gen, gen_new),
-                m_hi=jnp.where(merged & kept, jnp.maximum(state["m_hi"], m_new), state["m_hi"]),
+                bin=advance(state["bin"], mass_bin(m_new)),
                 events=e + merged,
             )
 
         state = dict(key=k_run, s=jnp.asarray(0.0), n=n0, m=m, chi=chi,
-                     gen=jnp.ones(size), m_hi=m_hi, events=jnp.asarray(0), out=blank)
+                     gen=jnp.ones(size), bin=mass_bin(m), events=jnp.asarray(0), out=blank)
         return jax.lax.while_loop(running, attempt, state)["out"]

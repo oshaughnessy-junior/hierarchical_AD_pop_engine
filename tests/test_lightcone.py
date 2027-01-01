@@ -10,6 +10,7 @@ from scipy.integrate import quad
 from hierarchical_ad_pop_engine.cascade.pair_flow import PairFlowSolver, powerlaw_natal
 from hierarchical_ad_pop_engine.contracts import EnvBatch, MergerAtoms, check_atoms, flatten
 from hierarchical_ad_pop_engine.lightcone import (
+    CMC_PAIRING,
     ClockedCoagulation,
     EnvironmentPopulation,
     FlatLCDM,
@@ -351,15 +352,16 @@ def test_peak_rate_has_its_maximum_at_z_peak():
     assert float(z[jnp.argmax(rate.log_rate(z))]) == pytest.approx(3.2, abs=0.01)
 
 
-def test_loss_and_steady_rate_match_the_mean_field():
-    # Constant kernel, every remnant kept: dN/dt = -(1 + loss) R with R = rate N0 N / 2,
-    # so N decays exponentially and mergers are (N0 - N) / (1 + loss).
-    env = cluster_env(300, 1e9, 200.0, 0.002, loss_per_merger=3.0, steady=1.0)
-    atoms = ClockedCoagulation(n_max=200).solve(THETA, env, jax.random.PRNGKey(0))
+def test_loss_and_event_rate_match_the_mean_field():
+    # Every remnant kept: each encounter removes one black hole, so N decays at the event
+    # rate for any kernel, and mergers are (N0 - N) / (1 + loss).
+    theta = dict(THETA, kernel_a=6.0, kernel_b=2.0)
+    env = cluster_env(300, 1e9, 200.0, 1.0, loss_per_merger=3.0, event_rate=0.2)
+    atoms = ClockedCoagulation(n_max=200).solve(theta, env, jax.random.PRNGKey(0))
     check_atoms(atoms, env)
     for t in (1.0, 5.0, 13.0):
         per_env = np.sum(np.where(atoms.age < t, np.exp(atoms.log_w), 0.0), axis=1)
-        expected = 200 * (1 - np.exp(-4 * 0.5 * 0.002 * 200 * t)) / 4
+        expected = 200 * (1 - np.exp(-0.2 * t)) / 4
         err = per_env.std() / np.sqrt(len(per_env))
         assert abs(per_env.mean() - expected) < 4 * err + 0.3
 
@@ -373,15 +375,27 @@ def test_mergers_outside_leave_no_remnants():
 
 
 def test_cmc_cluster_batch_counts():
-    # Flat kernel. Mergers are close to (black holes removed) / (lost per merger).
+    # Mergers are close to (black holes removed) / (lost per merger).
     env = cmc_cluster_batch(jnp.full(100, 4.85e5), jnp.full(100, 0.81), jnp.zeros(100))
     atoms = ClockedCoagulation(n_max=1024).solve(
-        dict(THETA, kernel_a=0.0, kernel_b=0.0), env, jax.random.PRNGKey(0))
+        dict(THETA, **CMC_PAIRING), env, jax.random.PRNGKey(0))
     t_exp, t_rh = float(env.extras["t_expand"][0]), float(env.extras["t_rh"][0])
     left = np.exp(-0.151 * t_exp * np.log1p(13.8 / t_exp) / t_rh)
     lost = float(env.extras["loss_per_merger"][0]) + 1.5
     expected = float(env.n_bh[0]) * (1 - left) / lost
     assert np.exp(atoms.log_w).sum(1).mean() == pytest.approx(expected, rel=0.1)
+
+
+def test_cmc_pairing_reproduces_the_remnant_share():
+    # CMC models with 1.6e6 stars, 1 pc, Z <= 0.002 (doi:10.5281/zenodo.20739155): 17.0%
+    # of mergers have a remnant parent. Natal spins are zero there.
+    theta = dict(THETA, alpha=0.6, m_max=40.5, chi_max=0.0, **CMC_PAIRING)
+    full = jnp.ones(12)
+    env = cmc_cluster_batch(0.603 * 1.6e6 * full, 0.82 * full, 0 * full, metallicity=6e-4)
+    atoms = ClockedCoagulation(n_max=768).solve(theta, env, jax.random.PRNGKey(0))
+    w = np.exp(atoms.log_w)
+    share = np.sum(w * (np.maximum(atoms.gen1, atoms.gen2) > 1)) / np.sum(w)
+    assert share == pytest.approx(0.17, rel=0.25)
 
 
 def test_cmc_merger_totals():

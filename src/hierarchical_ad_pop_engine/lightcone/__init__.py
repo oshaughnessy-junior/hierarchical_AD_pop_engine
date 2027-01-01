@@ -8,6 +8,7 @@ from .clocked import ClockedCoagulation
 from .cone import LightCone, grid_log_q
 from .cosmology import FlatLCDM
 from .environments import (
+    CMC_PAIRING,
     EnvironmentPopulation,
     LogNormal,
     PowerLaw,
@@ -18,6 +19,7 @@ from .formation import LogNormalPeakRate, MadauRate
 from .thin import ThinnedBank, check_thinning, thin
 
 __all__ = [
+    "CMC_PAIRING",
     "ClockedCoagulation",
     "EnvironmentPopulation",
     "FlatLCDM",

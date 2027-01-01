@@ -150,7 +150,7 @@ class PairFlowSolver(eqx.Module):
         row = (env.v_esc, env.n_bh, env.log_rate_const, env.extras)
         if self.depletion is not None and "t_expand" in env.extras:
             raise NotImplementedError("t_expand needs the clock, not a depletion target")
-        unread = {"loss_per_merger", "steady", "inside"} & set(env.extras)
+        unread = {"loss_per_merger", "event_rate", "inside"} & set(env.extras)
         if unread:
             raise NotImplementedError(f"PairFlowSolver does not model {sorted(unread)}")
         if self.common_draws:

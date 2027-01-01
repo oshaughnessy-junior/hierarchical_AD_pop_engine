@@ -152,13 +152,16 @@ def star_cluster_batch(
     )
 
 
+#: Kernel exponents that reproduce the remnant shares of CMC clusters, for ``theta``.
+CMC_PAIRING = {"kernel_a": 7.0, "kernel_b": 2.0}
+
+
 def cmc_cluster_batch(
     mass: Array,
     r_half: Array,
     log_q: Array,
     *,
     metallicity: Array | float = 2e-3,
-    mean_kernel: float = 1.0,
     bh_per_msun: float = 1.98e-3,
     removal: float = 0.151,
     lost_per_merger: float = 7.12,
@@ -184,9 +187,9 @@ def cmc_cluster_batch(
     mergers there. Anything faster is an extrapolation: treat these constants as free
     parameters with wide priors. See ``docs/LIGHTCONE.md``.
 
-    ``mean_kernel`` is the mean of ``K(m1, m2)`` over random natal pairs. Rates are divided
-    by it, so the fitted rates hold for any pairing kernel. Use a solver that reads
-    ``loss_per_merger``, ``steady`` and ``inside``, such as ``ClockedCoagulation``.
+    Encounter rates do not depend on the pairing kernel, which decides only who meets. Use
+    :data:`CMC_PAIRING` to match the remnant shares of CMC. The solver must read
+    ``event_rate``, ``loss_per_merger`` and ``inside``, as ``ClockedCoagulation`` does.
     """
     env = star_cluster_batch(
         mass, r_half, log_q, bh_per_msun=bh_per_msun, zeta=zeta, extras=extras
@@ -197,10 +200,12 @@ def cmc_cluster_batch(
     alone = 1.5
     lost = lost_per_merger * (env.v_esc / 100.0) ** lost_slope
     lost = jnp.maximum(lost * (metallicity / 2e-4) ** lost_metallicity, alone)
-    rate = 2.0 * removal / (env.n_bh * env.extras["t_rh"] * lost * mean_kernel)
+    loss = lost - alone
+    # Each encounter removes lost / (1 + loss) black holes on average.
+    event_rate = removal / env.extras["t_rh"] * (1.0 + loss) / lost
     outside = (1.0 - inside) / (1.0 + (env.v_esc / inside_speed) ** inside_power)
     return EnvBatch(
-        v_esc=env.v_esc, n_bh=env.n_bh, log_rate_const=jnp.log(rate), log_q=log_q,
-        extras={**env.extras, "metallicity": metallicity, "loss_per_merger": lost - alone,
-                "steady": full, "inside": 1.0 - outside},
+        v_esc=env.v_esc, n_bh=env.n_bh, log_rate_const=env.log_rate_const, log_q=log_q,
+        extras={**env.extras, "metallicity": metallicity, "loss_per_merger": loss,
+                "event_rate": event_rate, "inside": 1.0 - outside},
     )

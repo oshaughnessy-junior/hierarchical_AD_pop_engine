@@ -135,24 +135,38 @@ The merger constants are fitted to the total counts of 173 public CMC models
    In this range, 94% of models with at least 20 mergers are within 30%. Above it, treat
    the scalings as free parameters with wide priors.
 3. **The hierarchical share depends strongly on natal spin.** CMC black holes are born
-   without spin. At 120 km/s (N = 1.6e6) 17% of CMC mergers have a remnant parent. With
-   the kernel `(m1 + m2)^2` the model gives 11% for zero natal spin and 6% for spins of
-   about 0.1. The pairing kernel matters too: `(m1 + m2) q^2` gives 9% for zero spin.
+   without spin. At 120 km/s (N = 1.6e6) the model gives 18% of mergers a remnant parent
+   for zero spin and 10% for spins of about 0.1. CMC has 17%.
 
 ### Hierarchical mergers against CMC
 
-Zero natal spins, kernel `(m1 + m2)^2`, natal slope 0.6 up to 40.5 Msun. Model runs use
-Z = 0.0006, CMC values average Z = 0.0002 to 0.002. This is a comparison, not a fit.
+`CMC_PAIRING` is the pairing law `(m1 + m2)^7 q^2`. The exponents were chosen on the
+remnant shares and the `m1 > 60` tail of eight cluster sizes at Z <= 0.002, with natal masses
+`m^-0.6` on 5 to 40.5 Msun and zero spin. Exponents of 6 to 8 on the total mass do about
+as well, so vary them in a fit. Model at Z = 0.0006, CMC averaged over Z <= 0.002:
 
 | Stars, virial radius | `v_esc` | Remnant parent, model | CMC | `m1 > 60`, model | CMC |
 |---|---|---|---|---|---|
-| 8e5, 2 pc | 60 | 4.8% | 6.7% | 2.7% | 5.4% |
-| 8e5, 1 pc | 85 | 7.5% | 13.4% | 4.7% | 5.5% |
-| 1.6e6, 1 pc | 120 | 11.2% | 17.0% | 4.6% | 7.3% |
-| 3.2e6, 1 pc | 170 | 20.9% | 26.4% | 7.2% | 8.6% |
-| 1e7, 2 pc | 213 | 28.4% | 33.1% | 7.7% | 14.9% |
+| 8e5, 2 pc | 60 | 11.3% | 6.7% | 5.0% | 5.4% |
+| 8e5, 1 pc | 85 | 13.9% | 13.4% | 5.8% | 5.5% |
+| 8e5, 0.5 pc | 120 | 17.7% | 14.8% | 5.6% | 4.2% |
+| 1.6e6, 1 pc | 120 | 18.0% | 17.0% | 5.5% | 7.3% |
+| 1.6e6, 0.5 pc | 170 | 25.6% | 23.8% | 6.7% | 4.6% |
+| 3.2e6, 1 pc | 170 | 24.2% | 26.4% | 7.1% | 8.6% |
+| 1e7, 2 pc | 213 | 31.9% | 33.1% | 12.2% | 14.9% |
 
-The model is low everywhere in this table, so its hierarchical rates are not calibrated.
+For sizes and metallicities not used in the choice, the share is within 25% in seven of
+eight cases. It is 70% too high for loose clusters (1.6e6, 4 pc), and the largest
+deviation elsewhere is 22% low. In loose clusters use the result with care.
+
+Why a steep law: the recoil fits keep the same fraction of remnants as CMC, event by
+event (for example 86.0% in both for first-generation mergers at 100 to 140 km/s). The
+shallower `(m1 + m2)^2` paired black holes of too unequal mass (median ratio 0.58 against
+0.87 in CMC), so recoils were too large and too few remnants stayed.
+
+The natal masses must follow metallicity. The upper end for first-generation members of
+CMC mergers is about 42 Msun at Z = 0.002, 28 at 0.0063, 21 at 0.011 and 15 at 0.02, apart
+from rare products of stellar collisions.
 
 `PairFlowSolver` does not model these losses and refuses such environments. Use
 `ClockedCoagulation`.
