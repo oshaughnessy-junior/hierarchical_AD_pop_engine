@@ -84,6 +84,8 @@ Only the solver work edits `red_team/backup_particle_mc.py`. Changes to
 1. **Same answers, explicit settings.** With the legacy remnant option, the solver
    object reproduces the frozen outputs bit for bit at fixed keys. Published fits are
    the default for new work and are checked against published values.
+   Ejection can be switched off by name. A large escape speed does not stand in for
+   that: at 1000 km/s the old recoil fit still ejects many second-generation remnants.
 2. **Batches of environments.** A batch matches one-at-a-time solves. Time and peak
    memory are reported for 1, 24 and 256 environments.
 3. **Merger ages.** The clocked cascade matches an independent reference solver in
