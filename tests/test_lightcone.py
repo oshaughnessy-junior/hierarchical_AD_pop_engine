@@ -382,7 +382,7 @@ def test_cmc_cluster_batch_counts():
         dict(THETA, **CMC_PAIRING), env, jax.random.PRNGKey(0))
     t_exp, t_rh = float(env.extras["t_expand"][0]), float(env.extras["t_rh"][0])
     left = np.exp(-0.151 * t_exp * np.log1p(13.8 / t_exp) / t_rh)
-    lost = float(env.extras["loss_per_merger"][0]) + 1.5
+    lost = float(env.extras["removed_per_merger"][0])
     expected = float(env.n_bh[0]) * (1 - left) / lost
     assert np.exp(atoms.log_w).sum(1).mean() == pytest.approx(expected, rel=0.1)
 
@@ -406,7 +406,7 @@ def test_cmc_merger_totals():
     env = cmc_cluster_batch(0.603 * stars, jnp.full(3, 0.82), jnp.zeros(3), metallicity=6e-4)
     t_exp = env.extras["t_expand"]
     left = jnp.exp(-0.151 * t_exp * jnp.log1p(13.8 / t_exp) / env.extras["t_rh"])
-    total = env.n_bh * (1 - left) / (env.extras["loss_per_merger"] + 1.5)
+    total = env.n_bh * (1 - left) / env.extras["removed_per_merger"]
     np.testing.assert_allclose(total, [107, 284, 723], rtol=0.2)
 
 
@@ -449,3 +449,63 @@ def test_no_delay_respects_formation_start_and_empty_catalog():
     assert jnp.isneginf(cone.log_rate(make_atoms([0.], [0.]), env, 2.)).all()
     catalog = draw_catalog(cone, make_atoms([], []), env, seed=0)
     assert all(len(x) == 0 for x in catalog.values())
+
+
+def test_cmc_metallicity_and_reserved_inputs():
+    args = (jnp.full(2, 6.03e6), jnp.full(2, 1.64), jnp.zeros(2))
+    z = jnp.array([0.0002, 0.025])
+    extra = {"metallicity": z}
+    env = cmc_cluster_batch(*args, extras=extra)
+    direct = cmc_cluster_batch(*args, metallicity=z)
+    np.testing.assert_array_equal(env.extras["metallicity"], z)
+    d = env.extras["removed_per_merger"]
+    np.testing.assert_allclose(d, direct.extras["removed_per_merger"])
+    assert d[0] < d[1]
+    with pytest.raises(ValueError, match="only once"):
+        cmc_cluster_batch(*args, extras=extra, metallicity=z)
+    with pytest.raises(ValueError, match="event_rate"):
+        cmc_cluster_batch(*args, extras={"event_rate": z})
+
+
+def test_total_removal_budget_at_both_retention_extremes():
+    # At D=2 every other proposal merges. The rest remove a single hole if
+    # remnants stay and are null proposals if both parents are lost.
+    inside = jnp.repeat(jnp.array([0., 1.]), 80)
+    env = cluster_env(160, 1e9, 200., 1., inside=inside,
+                      removed_per_merger=2., removal_rate=0.3)
+    theta = dict(THETA, mu=20., sigma=4., chi_loc=0., chi_scale=0.1)
+    key = jax.random.PRNGKey(3)
+    expected = 100 * (1 - np.exp(-0.3 * 4))
+    for solver in (ClockedCoagulation(n_max=200, t_max=4.),
+                   PairFlowSolver(n_seed=128, births=16, n_steps=48, t_max=4.)):
+        if isinstance(solver, PairFlowSolver):
+            atoms, report = solver.solve_with_report(theta, env, key)
+            np.testing.assert_allclose(report.n_left.mean(), 200 - 2 * expected, rtol=0.02)
+        else:
+            atoms = solver.solve(theta, env, key)
+        check_atoms(atoms, env)
+        counts = np.exp(atoms.log_w).sum(1).reshape(2, -1)
+        np.testing.assert_allclose(counts.mean(1), expected, rtol=0.05)
+
+
+@pytest.mark.slow
+def test_cmc_high_escape_speed_resolution():
+    # Compare merger-weighted fractions, with independent clusters as sampling units.
+    theta = dict(THETA, alpha=0.6, m_max=40.5, chi_max=0., **CMC_PAIRING)
+    full = jnp.ones(64)
+    env = cmc_cluster_batch(6.03e6 * full, 1.64 * full, 0 * full, metallicity=6e-4)
+
+    def estimate(n, seed):
+        a = ClockedCoagulation(n_max=n).solve(theta, env, jax.random.PRNGKey(seed))
+        w = np.exp(a.log_w)
+        total = w.sum(1)
+        counts = np.stack([(w * mask).sum(1) for mask in (
+            np.maximum(a.gen1, a.gen2) > 1, a.m1 > 60)])
+        p = counts.sum(1) / total.sum()
+        residual = counts - p[:, None] * total
+        return p, residual.std(1, ddof=1) / (np.sqrt(env.size) * total.mean())
+
+    low, se_low = estimate(1024, 87)
+    high, se_high = estimate(2048, 88)
+    assert np.all(np.abs(low - high) < 4 * np.hypot(se_low, se_high))
+    np.testing.assert_allclose(high, [0.33, 0.13], atol=0.02)

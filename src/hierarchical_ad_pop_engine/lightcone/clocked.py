@@ -20,6 +20,9 @@ Three optional entries of ``extras`` describe black holes that leave without mer
 * ``inside``: probability that a merger happens in the cluster. A binary that merges after
   it was ejected leaves no remnant behind. Its merger is dated at the ejection.
 
+CMC supplies ``removal_rate`` per black hole and ``removed_per_merger`` instead
+of ``event_rate`` and ``loss_per_merger``. These specify total losses including mergers.
+
 The output is a fixed bank. It is not differentiable in ``theta``; gradients reach the
 environment distribution, formation history and cosmology through the light cone.
 """
@@ -33,7 +36,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
-from ..contracts import EnvBatch, MergerAtoms
+from ..contracts import EnvBatch, MergerAtoms, check_removal_fields
 from ..kernels import log_pairing_kernel
 from ..remnants.published import radiated_fraction, recoil_components, recoil_speed
 from ..remnants.spin_vector import chi_rem_vec
@@ -78,6 +81,7 @@ class ClockedCoagulation(eqx.Module):
         if self.n_max < 2:
             raise ValueError("n_max must be at least 2")
         keys = jax.random.split(key, env.size)
+        check_removal_fields(env.extras)
         rows = (env.v_esc, env.n_bh, env.log_rate_const, env.extras)
         atoms = jax.vmap(lambda k, row: self._solve_one(theta, k, *row))(keys, rows)
         index = jnp.broadcast_to(jnp.arange(env.size)[:, None], atoms.m1.shape)
@@ -109,7 +113,8 @@ class ClockedCoagulation(eqx.Module):
         # Work in the operational time s with ds = dt/tau, where the rate is constant.
         t_exp = extras.get("t_expand")
         loss = jnp.asarray(extras.get("loss_per_merger", 0.0))
-        event_rate = extras.get("event_rate")
+        removed = extras.get("removed_per_merger")
+        event_rate = extras.get("removal_rate", extras.get("event_rate"))
         inside = jnp.asarray(extras.get("inside", 1.0))
         s_max = self.t_max if t_exp is None else t_exp * jnp.log1p(self.t_max / t_exp)
         active = jnp.arange(size) < n0
@@ -178,7 +183,6 @@ class ClockedCoagulation(eqx.Module):
                 wait = jax.random.exponential(k_s) / (event_rate * n)
                 s = state["s"] + jnp.where(accept, wait, 0.0)
             hit = accept & (s < s_max)
-            merged = hit & (jax.random.uniform(k_loss) * (1.0 + loss) < 1.0)
 
             # Heavier black hole first, as the remnant fits require.
             big, small = jnp.where(m[i] >= m[j], i, j), jnp.where(m[i] >= m[j], j, i)
@@ -191,6 +195,16 @@ class ClockedCoagulation(eqx.Module):
             kick = recoil_speed(*recoil_components(q, spins[0], spins[1]), phase)
             kept = (kick < v_now) | (not self.ejection)
             kept = kept & (jax.random.uniform(k_in) < inside)
+            u = jax.random.uniform(k_loss)
+            if removed is None:
+                merged = hit & (u * (1.0 + loss) < 1.0)
+            else:
+                # A proposal merges with probability 1/D. When its hypothetical
+                # remnant escapes, skip another 1/D of proposals. This offsets
+                # the second parent lost and leaves one mean removal per proposal.
+                draw = u * removed
+                merged = hit & (draw < 1.0)
+                hit = hit & (merged | kept | (draw >= 2.0))
             radiated = radiated_fraction(q, spins[0, 2], spins[1, 2])
             m_new = (m[big] + m[small]) * (1.0 - radiated)
             remnant_spin = chi_rem_vec(m[big], m[small], spins[0], spins[1])

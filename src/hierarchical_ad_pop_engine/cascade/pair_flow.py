@@ -42,7 +42,7 @@ import jax.numpy as jnp
 from jax import Array
 from jax.scipy.stats import norm
 
-from ..contracts import EnvBatch, MergerAtoms
+from ..contracts import EnvBatch, MergerAtoms, check_removal_fields
 from ..remnants.kick_vector import v_kick_vec
 from ..remnants.mass import M_rem
 from ..remnants.published import radiated_fraction, recoil_components, retention_probability
@@ -105,7 +105,8 @@ class PairFlowSolver(eqx.Module):
     together, per Gyr and black hole present, and replaces ``log_rate_const``, so the
     pairing only decides who meets; ``inside`` is the probability that a merger happens in
     the environment, since the others leave no remnant. Unmerged losses count in
-    ``CascadeReport.depletion``.
+    ``CascadeReport.depletion``. CMC instead supplies ``removal_rate`` and
+    ``removed_per_merger`` including both merged and unmerged losses.
     """
 
     log_natal_mass: Callable = eqx.field(static=True, default=gaussian_natal)
@@ -168,10 +169,11 @@ class PairFlowSolver(eqx.Module):
         return self.solve_with_report(theta, env, key)[0]
 
     def solve_with_report(self, theta, env: EnvBatch, key) -> tuple[MergerAtoms, CascadeReport]:
+        check_removal_fields(env.extras)
         row = (env.v_esc, env.n_bh, env.log_rate_const, env.extras)
         if self.depletion is not None and "t_expand" in env.extras:
             raise NotImplementedError("t_expand needs the clock, not a depletion target")
-        losses = {"loss_per_merger", "event_rate", "inside"} & set(env.extras)
+        losses = {"loss_per_merger", "event_rate", "inside", "removal_rate"} & set(env.extras)
         if self.depletion is not None and losses:
             raise NotImplementedError(f"{sorted(losses)} need the clock, not a depletion target")
         if self.common_draws:
@@ -268,6 +270,9 @@ class PairFlowSolver(eqx.Module):
             return kernel_K(heavy, light, theta["kernel_a"], theta["kernel_b"], self.settings)
 
         loss, event_rate = extras.get("loss_per_merger"), extras.get("event_rate")
+        removed = extras.get("removed_per_merger")
+        if removed is not None:
+            event_rate = extras["removal_rate"]
         # Steps of equal fractional depletion for a pool that decays as 1 / (1 + t / tau).
         partner = jax.random.permutation(jax.random.PRNGKey(0), m0)
         mean_k = jnp.mean(pair_rate(jnp.maximum(m0, partner), jnp.minimum(m0, partner)))
@@ -344,13 +349,23 @@ class PairFlowSolver(eqx.Module):
             delta = kernel * present * present[partner] / chance / (2 * self.partners)
             delta = jnp.where((slot < in_use) & (partner != slot), delta, 0.0)
 
+            unmerged = loss
+
             def consumed(delta):
                 own = other = delta
-                if loss is not None:
+                if unmerged is not None:
                     # Unmerged ejections take the lighter member of the pair.
                     lighter = m < m[partner]
-                    own = delta * (1 + loss * lighter)
-                    other = delta * (1 + loss * ~lighter)
+                    if removed is not None and self.follow_flow:
+                        # Each slot pays only for its own draws. Normalize the
+                        # lighter share so the sample spends the removal budget.
+                        weight = lighter + 0.5 * (m == m[partner])
+                        total = jnp.sum(delta * weight)
+                        fraction = weight * jnp.sum(delta) / jnp.where(total > 0, total, 1.)
+                        fraction = jnp.where(total > 0, fraction, 1.)
+                        return jnp.sum(delta * (2 + unmerged * fraction), 0)
+                    own = delta * (1 + unmerged * lighter)
+                    other = delta * (1 + unmerged * ~lighter)
                 if self.follow_flow:
                     # Each slot pays for its own draws twice and nothing as a partner. That
                     # is the same on average, and a slot that holds little is never asked
@@ -394,16 +409,25 @@ class PairFlowSolver(eqx.Module):
                 if event_rate is not None:
                     share_kept = delta[picked] / odds
                     kept = jnp.sum(keep * share_kept) / jnp.maximum(jnp.sum(share_kept), 1e-30)
-                    mergers = event_rate * dt / (gone - 1)  # per black hole present
-                    fall = jnp.maximum((gone - kept) * mergers, 1e-12)
-                    amount = mergers * before / jnp.where(speed > 0, speed, 1.0) * -jnp.expm1(-fall) / fall
+                    if removed is None:
+                        mergers = event_rate * dt / (gone - 1)
+                        fall = (gone - kept) * mergers
+                    else:
+                        # Each merger consumes 2 - kept. Allocate the remaining
+                        # removal budget to unmerged lighter partners.
+                        unmerged = removed - 2 + kept
+                        fall = event_rate * dt
+                        mergers = fall / removed
+                    fall = jnp.maximum(fall, 1e-12)
+                    amount = mergers * before / jnp.where(speed > 0, speed, 1.0)
+                    amount = amount * -jnp.expm1(-fall) / fall
             delta = amount * delta
             asked = jnp.sum(delta)
             want = consumed(delta)
             over = want > occ
             fit = jnp.where(over, occ / jnp.where(over, want, 1.0), 1.0)
             delta = delta * (fit if self.follow_flow else jnp.minimum(fit, fit[partner]))
-            if loss is None:
+            if unmerged is None:
                 asked = jnp.sum(want) / 2
             capped = (asked - jnp.sum(delta)) / jnp.where(asked > 0, asked, 1.0)
             flow = delta[picked] / odds

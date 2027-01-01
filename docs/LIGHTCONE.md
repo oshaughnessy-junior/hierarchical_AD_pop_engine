@@ -120,23 +120,54 @@ with black-hole counts, 70 to 95% of those lost after 0.1 Gyr never merged. The 
   leave a remnant behind.
 - An unmerged ejection removes the lighter member of an encounter.
 
+Write ``D = removed_per_merger`` for the total number lost per merger (minimum two)
+and ``R = removal_rate`` for the initial fractional removal rate. For retention probability
+``p`` including the inside fraction, the unmerged losses per merger must be ``D - 2 + p``.
+The reference solver proposes at rate ``R N / (1 + t/t_expand)``. Each proposal merges
+with probability ``1/D``, does nothing with probability ``(1-p)/D``, and otherwise ejects
+the lighter member. The expected removal is exactly one per proposal until fewer
+than two particles remain. PairFlow estimates ``p`` from the sampled flow at each step.
+Ordinary clusters can still set ``event_rate`` and ``loss_per_merger`` separately.
+Supply ``metallicity`` directly or via ``extras``, never both. Its default is 0.002.
+The natal mass cutoff remains a separate input (``extras["m_max"]``).
+
 The merger constants are fitted to the total counts of 173 public CMC models
 ([Zenodo 20739155](https://zenodo.org/records/20739155), CC BY 4.0; grid of
 [Kremer et al. 2020](https://arxiv.org/abs/1911.00018) and later additions). One model
 (N = 8e5, 0.5 pc, 2 kpc, Z = 0.0002) lists no ejected mergers and is left out.
+
+### Reproducing the count check and table
+
+Download both original merger lists from the Zenodo record above. From the repository
+root in the engine environment run
+
+```sh
+PYTHONPATH=src python demo/lightcone/check_cmc.py \
+  BBHmergers_CMC_metallicitygrid_old.dat BBHmergers_CMC_metallicitygrid_new.dat --simulate
+```
+
+The script verifies the release checksums, excludes model 3, and cuts at 13.8 Gyr.
+It assumes ``M = 0.603 N`` solar masses and ``r_half = 0.82 r_vir``. For IDs 149 and
+177 the recorded size is 1. We interpret these two as the 10-million-star models
+in the calibration. For the other entries the size unit is 100,000 stars.
+Of 128 models with at least 20 mergers, 121 fall within 30% of the default count.
+An independent unweighted least-squares fit of log removed per merger on that subset
+gives 7.171, -1.001 and 0.0602 for the normalization and two exponents. We retain the
+original calibration (7.12, -1.02, 0.061). This check holds the removal and expansion
+rates fixed. The merger lists alone do not measure the evolving black-hole inventory.
 
 ### Limits of the calibration
 
 1. **Metallicity: 0.0002 to 0.025.** The black-hole counts behind the removal rate come
    from Z = 0.0002 only. Fitted below Z = 0.01, the model predicts 10 to 23% too many
    mergers above it.
-2. **Escape speed: 21 to 213 km/s, and only two models lie above 170 km/s.** Both have
+2. **Escape speed: 21 to 213 km/s, and only two models lie above 171 km/s.** Both have
    1e7 stars and the fit gives 1.5 times their mergers (1.6 times when they are held out).
    In this range, 94% of models with at least 20 mergers are within 30%. Above it, treat
    the scalings as free parameters with wide priors.
 3. **The hierarchical share depends strongly on natal spin.** CMC black holes are born
-   without spin. At 120 km/s (N = 1.6e6) the model gives 18% of mergers a remnant parent
-   for zero spin and 10% for spins of about 0.1. CMC has 17%.
+   without spin. At 120 km/s (N = 1.6e6) the updated zero-spin model gives 17.7% of mergers a
+   remnant parent. CMC has 17.1%.
 
 ### Hierarchical mergers against CMC
 
@@ -147,17 +178,21 @@ as well, so vary them in a fit. Model at Z = 0.0006, CMC averaged over Z <= 0.00
 
 | Stars, virial radius | `v_esc` | Remnant parent, model | CMC | `m1 > 60`, model | CMC |
 |---|---|---|---|---|---|
-| 8e5, 2 pc | 60 | 11.3% | 6.7% | 5.0% | 5.4% |
-| 8e5, 1 pc | 85 | 13.9% | 13.4% | 5.8% | 5.5% |
-| 8e5, 0.5 pc | 120 | 17.7% | 14.8% | 5.6% | 4.2% |
-| 1.6e6, 1 pc | 120 | 18.0% | 17.0% | 5.5% | 7.3% |
-| 1.6e6, 0.5 pc | 170 | 25.6% | 23.8% | 6.7% | 4.6% |
-| 3.2e6, 1 pc | 170 | 24.2% | 26.4% | 7.1% | 8.6% |
-| 1e7, 2 pc | 213 | 31.9% | 33.1% | 12.2% | 14.9% |
+| 8e5, 2 pc | 60 | 10.6% | 6.7% | 5.4% | 5.4% |
+| 8e5, 1 pc | 85 | 13.7% | 13.4% | 5.0% | 5.5% |
+| 8e5, 0.5 pc | 120 | 18.0% | 14.8% | 5.6% | 4.2% |
+| 1.6e6, 1 pc | 120 | 17.7% | 17.1% | 5.8% | 7.3% |
+| 1.6e6, 0.5 pc | 170 | 24.8% | 23.8% | 6.4% | 4.6% |
+| 3.2e6, 1 pc | 170 | 25.1% | 26.5% | 7.3% | 8.6% |
+| 1e7, 2 pc | 213 | 34.0% | 33.1% | 12.6% | 14.9% |
 
-For sizes and metallicities not used in the choice, the share is within 25% in seven of
-eight cases. It is 70% too high for loose clusters (1.6e6, 4 pc), and the largest
-deviation elsewhere is 22% low. In loose clusters use the result with care.
+Each row pools mergers from 64 simulated clusters at ``n_max=1024``. For this steep
+kernel use at least 1,024 particles and check convergence for the observable of
+interest. In a separate 213 km/s run (64 clusters, seed 87), increasing ``n_max``
+from 1,024 to 2,048 changed the remnant share from 33.44% to 33.48% and the heavy
+share from 12.81% to 12.72%. The default 256 gave 34.11% and 13.84%.
+Earlier holdout checks predate the corrected removal law. Loose clusters in particular
+need independent validation before relying on the hierarchical share.
 
 Why a steep law: the recoil fits keep the same fraction of remnants as CMC, event by
 event (for example 86.0% in both for first-generation mergers at 100 to 140 km/s). The

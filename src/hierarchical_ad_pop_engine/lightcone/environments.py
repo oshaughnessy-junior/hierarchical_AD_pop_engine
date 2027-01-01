@@ -161,7 +161,7 @@ def cmc_cluster_batch(
     r_half: Array,
     log_q: Array,
     *,
-    metallicity: Array | float = 2e-3,
+    metallicity: Array | float | None = None,
     bh_per_msun: float = 1.98e-3,
     removal: float = 0.151,
     lost_per_merger: float = 7.12,
@@ -183,29 +183,36 @@ def cmc_cluster_batch(
 
     The defaults are fitted to public CMC merger lists (doi:10.5281/zenodo.20739155) and
     cover metallicities 0.0002 to 0.025, 2e5 to 1e7 initial stars and escape speeds 21 to
-    213 km/s. **Only two models lie above 170 km/s**, and the fit gives 1.5 times too many
+    213 km/s. **Only two models lie above 171 km/s**, and the fit gives 1.5 times too many
     mergers there. Anything faster is an extrapolation: treat these constants as free
     parameters with wide priors. See ``docs/LIGHTCONE.md``.
 
     Encounter rates do not depend on the pairing kernel, which decides only who meets. Use
     :data:`CMC_PAIRING` to match the remnant shares of CMC. The solver must read
-    ``event_rate``, ``loss_per_merger`` and ``inside``, as ``ClockedCoagulation`` does.
+    ``removal_rate``, ``removed_per_merger`` and ``inside``. Supply metallicity either
+    directly or in extras (default 0.002). The removal budget is floored at two
+    to allow both parents to leave even when no remnants are retained.
     """
+    extras = dict(extras or {})
+    if "metallicity" in extras:
+        if metallicity is not None:
+            raise ValueError("supply metallicity only once")
+        metallicity = extras.pop("metallicity")
+    reserved = {"event_rate", "loss_per_merger", "inside", "removed_per_merger",
+                "removal_rate", "mass", "r_half", "t_rh", "t_expand"} & extras.keys()
+    if reserved:
+        raise ValueError(f"CMC computes these extras internally: {sorted(reserved)}")
     env = star_cluster_batch(
         mass, r_half, log_q, bh_per_msun=bh_per_msun, zeta=zeta, extras=extras
     )
-    full = jnp.ones_like(env.v_esc)
-    metallicity = metallicity * full
-    # A merger by itself removes one black hole if the remnant stays and two if not.
-    alone = 1.5
+    metallicity = jnp.broadcast_to(
+        2e-3 if metallicity is None else metallicity, env.v_esc.shape
+    )
     lost = lost_per_merger * (env.v_esc / 100.0) ** lost_slope
-    lost = jnp.maximum(lost * (metallicity / 2e-4) ** lost_metallicity, alone)
-    loss = lost - alone
-    # Each encounter removes lost / (1 + loss) black holes on average.
-    event_rate = removal / env.extras["t_rh"] * (1.0 + loss) / lost
+    lost = jnp.maximum(lost * (metallicity / 2e-4) ** lost_metallicity, 2.0)
     outside = (1.0 - inside) / (1.0 + (env.v_esc / inside_speed) ** inside_power)
     return EnvBatch(
         v_esc=env.v_esc, n_bh=env.n_bh, log_rate_const=env.log_rate_const, log_q=log_q,
-        extras={**env.extras, "metallicity": metallicity, "loss_per_merger": loss,
-                "event_rate": event_rate, "inside": 1.0 - outside},
+        extras={**env.extras, "metallicity": metallicity, "removed_per_merger": lost,
+                "removal_rate": removal / env.extras["t_rh"], "inside": 1.0 - outside},
     )

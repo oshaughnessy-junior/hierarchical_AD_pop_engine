@@ -192,8 +192,8 @@ metallicities 0.0002 to 0.025, initial escape speeds 21 to 213 km/s). Status:
   ejected before they merge are included. The two largest clusters get 1.5 times too many.
 - **Hierarchical shares:** a pairing law `(m1+m2)^7 q^2` with zero natal spin matches the
   share with a remnant parent from 85 to 213 km/s, and roughly the share above 60 solar
-  masses (12.2% against 14.9% at 213 km/s). On models not used to choose it, 7 of 8 shares
-  agree within 25%. Loose clusters come out 70% too high.
+  masses (12.6% against 14.9% at 213 km/s). See ``LIGHTCONE.md`` for the updated
+  calibration checks. The original holdout results predate the removal correction.
 - **To vary in the grid:** mass exponent 6 to 8, natal spin, and an upper natal mass that
   falls with metallicity.
 - **Above 213 km/s:** nothing to calibrate against. The scalings are free parameters with
