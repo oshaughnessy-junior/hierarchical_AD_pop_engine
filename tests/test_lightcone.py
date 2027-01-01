@@ -9,6 +9,7 @@ from scipy.integrate import quad
 
 from hierarchical_ad_pop_engine.cascade.pair_flow import PairFlowSolver, powerlaw_natal
 from hierarchical_ad_pop_engine.contracts import EnvBatch, MergerAtoms, check_atoms, flatten
+from hierarchical_ad_pop_engine.kernels import log_pairing_kernel
 from hierarchical_ad_pop_engine.lightcone import (
     CMC_PAIRING,
     ClockedCoagulation,
@@ -24,6 +25,7 @@ from hierarchical_ad_pop_engine.lightcone import (
     grid_log_q,
     star_cluster_batch,
 )
+from hierarchical_ad_pop_engine.lightcone.clocked import _limit_encounters
 from hierarchical_ad_pop_engine.spin_orientation import Isotropic
 from tests.reference import exact_cascade
 
@@ -486,6 +488,57 @@ def test_total_removal_budget_at_both_retention_extremes():
         check_atoms(atoms, env)
         counts = np.exp(atoms.log_w).sum(1).reshape(2, -1)
         np.testing.assert_allclose(counts.mean(1), expected, rtol=0.05)
+
+
+def _one_heavy(theta, extras, key, n):
+    return jnp.full(n, 10.0).at[0].set(300.0), jnp.zeros(n)
+
+
+@pytest.mark.parametrize("ratio", [None, 1e9, 5.0, 1.0])
+def test_encounter_limit_on_one_heavy_black_hole(ratio):
+    # One black hole of 300 Msun among 199 of 10 Msun takes nearly every encounter. With
+    # the limit, its share of them is ratio times 2/n, the share of an average one.
+    n, n_env = 200, 4000
+    env = cluster_env(n_env, 1e9, float(n), 1.0, event_rate=0.02)
+    theta = dict(THETA, kernel_a=7.0, kernel_b=0.0)
+    if ratio is not None:
+        theta["max_encounter_ratio"] = ratio
+    solver = ClockedCoagulation(n_max=n, natal=_one_heavy, t_max=1.0)
+    atoms = solver.solve(theta, env, jax.random.PRNGKey(3))
+    first = np.isfinite(atoms.log_w[:, 0])
+    share = np.mean(np.asarray(atoms.m1)[first, 0] > 100)
+    assert first.sum() > 3500
+    if ratio is None or ratio > 100:
+        assert share > 0.99
+    else:
+        expected = ratio * 2 / n
+        assert abs(share - expected) < 4 * np.sqrt(expected / first.sum())
+    # The number of encounters does not depend on who meets.
+    assert np.isfinite(atoms.log_w).sum() / n_env == pytest.approx(n * (1 - np.exp(-0.02)), rel=0.02)
+
+
+def test_encounter_limit_holds_in_every_mass_bin():
+    mass = jnp.geomspace(5.0, 5000.0, 30)
+    log_k = log_pairing_kernel(mass[:, None], mass, 7.0, 2.0)
+    count = jnp.where(mass < 50, 100.0, 0.0).at[jnp.array([18, 25, 29])].set(1.0)
+
+    def rates(log_r):
+        k = jnp.exp(log_k + log_r[:, None] + log_r)
+        rate = jnp.sum(k * jnp.maximum(count - jnp.eye(30), 0.0), axis=1)
+        return rate / (jnp.sum(count * rate) / count.sum())
+
+    free = jnp.zeros(30)
+    assert rates(free)[count > 0].max() > 100
+    log_r = _limit_encounters(free, log_k, count, 10.0, steps=200)
+    assert rates(log_r)[count > 0].max() == pytest.approx(10.0, rel=1e-3)
+    assert np.all(log_r <= 0)
+    np.testing.assert_array_equal(_limit_encounters(free, log_k, count, 1e9), free)
+
+
+def test_encounter_limit_is_refused_where_it_is_not_supported():
+    env = cluster_env(1, 100.0, 50.0, 1e-3)
+    with pytest.raises(ValueError, match="max_encounter_ratio"):
+        PairFlowSolver().solve(dict(THETA, max_encounter_ratio=10.0), env, jax.random.PRNGKey(0))
 
 
 @pytest.mark.slow
