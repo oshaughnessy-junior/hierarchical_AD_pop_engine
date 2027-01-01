@@ -1,4 +1,4 @@
-"""Published recoil fit against known values."""
+"""Published recoil and radiated-mass fits against known values."""
 
 import jax
 import jax.numpy as jnp
@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from hierarchical_ad_pop_engine.remnants.published import (
+    radiated_fraction,
     recoil_components,
     recoil_speed,
     retention_probability,
@@ -14,6 +15,17 @@ from hierarchical_ad_pop_engine.remnants.published import (
 
 def _aligned(q, heavy, light):
     return recoil_components(q, (0.0, 0.0, heavy), (0.0, 0.0, light))
+
+
+def test_radiated_mass():
+    # Barausse et al. 2012: 4.83% for equal nonspinning holes. In the test-particle limit the
+    # energy lost is the binding energy at the innermost stable orbit.
+    assert float(radiated_fraction(1.0, 0.0, 0.0)) == pytest.approx(0.04827, abs=1e-5)
+    q = 1e-4
+    assert float(radiated_fraction(q, 0.0, 0.0)) / q == pytest.approx(1 - np.sqrt(8 / 9), rel=1e-2)
+    # Spins along the orbit radiate more, and the slope stays finite at zero spin.
+    assert radiated_fraction(1.0, 0.7, 0.7) > radiated_fraction(1.0, -0.7, -0.7)
+    assert np.isfinite(float(jax.grad(radiated_fraction, 1)(0.8, 0.0, 0.0)))
 
 
 def test_recoil_of_nonspinning_holes():

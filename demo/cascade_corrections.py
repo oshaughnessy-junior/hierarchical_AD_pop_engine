@@ -1,10 +1,10 @@
 """Before/after tables for the corrections to the merger cascade.
 
-    PYTHONPATH=src:. python demo/cascade_corrections.py recoil|weighting
+    PYTHONPATH=src:. python demo/cascade_corrections.py recoil|mass|weighting
 
-``recoil`` changes the remnant kicks in the new cascade. ``weighting`` compares the old
-and new cascades with a direct simulation of individual black holes, with every remnant
-kept, so that only the pair weighting differs.
+``recoil`` and ``mass`` change one remnant fit at a time in the new cascade. ``weighting``
+compares the old and new cascades with a direct simulation of individual black holes, with
+every remnant kept and the old mass fit, so that only the pair weighting differs.
 """
 
 import sys
@@ -40,11 +40,11 @@ def summary(w, gen, m1):
 def remnant_fits(rows):
     print("v_esc [km/s] | fits | mergers per environment | gen 2 | gen >=3 | m1 > 60")
     for v_esc in (100.0, 300.0, 1000.0, None):
-        for label, recoil in rows:
+        for label, recoil, mass in rows:
             if v_esc is None:
                 recoil = "none"
             solver = PairFlowSolver(
-                orientation=Isotropic.default(), recoil=recoil
+                orientation=Isotropic.default(), recoil=recoil, radiated_mass=mass
             )
             a = jax.jit(solver.solve)(THETA, env(v_esc or 1.0), jax.random.PRNGKey(0))
             w = np.exp(a.log_w)
@@ -76,7 +76,7 @@ def direct(rng, n, depletion):
 def weighting(n=1000):
     import red_team.backup_particle_mc as mc
 
-    flow = PairFlowSolver(t_max=150.0, recoil="none")
+    flow = PairFlowSolver(t_max=150.0, recoil="none", radiated_mass="legacy")
     # Enough time to pass every depletion below; each run is cut where it gets there.
     a = jax.jit(flow.solve)(THETA, env(1.0, n_bh=n, rate=2e-4), jax.random.PRNGKey(0))
     w, age, m1 = (np.asarray(x) for x in (np.exp(a.log_w), a.age, a.m1))
@@ -116,7 +116,10 @@ def weighting(n=1000):
 if __name__ == "__main__":
     kind = sys.argv[1]
     if kind == "recoil":
-        rows = [("old kicks", "legacy"), ("published kicks", "published")]
+        rows = [("old kicks", "legacy", "legacy"), ("published kicks", "published", "legacy")]
+        remnant_fits(rows)
+    elif kind == "mass":
+        rows = [("old mass", "published", "legacy"), ("published mass", "published", "published")]
         remnant_fits(rows)
     else:
         weighting()

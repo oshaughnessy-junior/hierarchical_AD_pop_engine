@@ -1,12 +1,17 @@
-"""Recoil from the published fit.
+"""Recoil and radiated mass from the published fits.
 
-`.kick` and `.kick_vector` are kept for earlier results, but they differ from the fit
-they cite. The aligned-spin recoil there uses 6.0e4 km/s, the coefficient of the superkick
-term, in place of 6.9e3 km/s, and multiplies the heavier spin by ``q``, not the
-lighter one. Its two in-plane components are added at a right angle, not at 145
-degrees.
+:mod:`.kick`, :mod:`.kick_vector` and :mod:`.mass` are kept for earlier results, but
+they differ from the fits they cite:
 
-Recoil: Lousto et al. 2012, arXiv:1201.1923, as in ``clusterbh_jax``.
+* The aligned-spin recoil there uses 6.0e4 km/s, the coefficient of the superkick
+  term, in place of 6.9e3 km/s, and multiplies the heavier spin by ``q``, not the
+  lighter one. Its two in-plane components are added at a right angle, not at 145
+  degrees.
+* The mass fit radiates 1.7% for equal nonspinning holes, where numerical
+  relativity gives 4.8%.
+
+Recoil: Lousto et al. 2012, arXiv:1201.1923, as in ``clusterbh_jax``. Mass:
+Barausse, Morozova and Rezzolla 2012, arXiv:1206.3803.
 """
 
 from __future__ import annotations
@@ -14,7 +19,21 @@ from __future__ import annotations
 import jax.numpy as jnp
 from jax import Array
 
-__all__ = ["recoil_components", "recoil_speed", "retention_probability"]
+__all__ = ["radiated_fraction", "recoil_components", "recoil_speed", "retention_probability"]
+
+
+def radiated_fraction(q: Array, chi_heavy_z: Array, chi_light_z: Array) -> Array:
+    """Energy radiated over the total mass, for ``q <= 1`` and aligned components."""
+    eta = q / (1 + q) ** 2
+    x = (chi_heavy_z + q**2 * chi_light_z) / (1 + q) ** 2
+    z1 = 1 + jnp.cbrt(1 - x**2) * (jnp.cbrt(1 + x) + jnp.cbrt(1 - x))
+    z2 = jnp.sqrt(3 * x**2 + z1**2)
+    # The root vanishes at x = 0, where sign(x) * root is smooth; keep its slope finite.
+    root = jnp.sqrt(jnp.maximum((3 - z1) * (3 + z1 + 2 * z2), 1e-24))
+    r_isco = 3 + z2 - jnp.sign(x) * root
+    e_isco = jnp.sqrt(1 - 2 / (3 * r_isco))
+    p0, p1 = 0.04827, 0.01707
+    return eta * (1 - e_isco) + 4 * eta**2 * (4 * p0 + 16 * p1 * x * (x + 1) + e_isco - 1)
 
 
 def recoil_components(

@@ -23,9 +23,9 @@ Differences from ``solve_implicit_fixed_point``:
   output cell, so number is conserved exactly (``int G = 1/2 int N A``) up to
   remnants leaving the grid.  The legacy gain uses full-width edge cells and the
   loss half-width ones.  ``legacy_edges=True`` reproduces the legacy measure.
-* **Remnant fits.**  The published recoil is the default; see
-  :mod:`..remnants.published`.  ``recoil="legacy"`` gives the kicks of the other grid
-  solvers.
+* **Remnant fits.**  The published recoil and radiated-mass fits are the default; see
+  :mod:`..remnants.published`.  ``recoil="legacy", radiated_mass="legacy"`` gives the
+  fits of the other grid solvers.
 * **Convergence** is relative: ``int |dN| / int N < tol``; check ``final_diff``.
 
 Gradients use the implicit function theorem and flow to the natal, kernel and
@@ -51,7 +51,7 @@ from ..kernels import log_pairing_kernel
 from ..remnants.kick import v_kick_aligned
 from ..remnants.marginal import chi_rem_at_orientation, v_kick_at_orientation
 from ..remnants.mass import M_rem
-from ..remnants.published import recoil_components, retention_probability
+from ..remnants.published import radiated_fraction, recoil_components, retention_probability
 from ..remnants.spin import chi_rem
 from ..spin_orientation import Aligned
 from .implicit import ImplicitSolveResult, _dchi_weights, _dm_log_weights
@@ -70,14 +70,18 @@ class PairTables(eqx.Module):
     base: Array
 
 
-def _class_maps(grid, orientation, recoil):
+def _class_maps(grid, orientation, recoil, radiated_mass):
     """Remnant maps of every pair class at one orientation, and the orientations.
 
     The maps return ``log(M_rem / m1)`` in grid steps, the remnant spin and a function of
     ``v_esc`` giving the retained fraction.
     """
-    if recoil not in ("published", "legacy", "none"):
-        raise ValueError(f"Unknown recoil {recoil!r}")
+    for name, value, allowed in (
+        ("recoil", recoil, ("published", "legacy", "none")),
+        ("radiated_mass", radiated_mass, ("published", "legacy")),
+    ):
+        if value not in allowed:
+            raise ValueError(f"{name} must be one of {allowed}, got {value!r}")
     N, Nc = grid.m.size, grid.chi.size
     dl = (grid.log_m[-1] - grid.log_m[0]) / (N - 1)
     shape = (N, Nc, Nc)
@@ -90,7 +94,10 @@ def _class_maps(grid, orientation, recoil):
 
     def maps(pt, retention_kind="sigmoid", w_over_v_esc=1.0):
         z1, z2 = (c1, c2) if aligned else (c1 * pt[0], c2 * pt[1])
-        mass = M_rem(m1, m2, z1, z2)
+        if radiated_mass == "published":
+            mass = (m1 + m2) * (1 - radiated_fraction(m2, z1, z2))
+        else:
+            mass = M_rem(m1, m2, z1, z2)
         if aligned:
             spin = chi_rem(m1, m2, c1, c2)
         else:
@@ -121,7 +128,9 @@ def _class_maps(grid, orientation, recoil):
     return maps, quad
 
 
-def remnant_shift_range(grid, orientation=None) -> tuple[np.ndarray, int]:
+def remnant_shift_range(
+    grid, orientation=None, radiated_mass="published"
+) -> tuple[np.ndarray, int]:
     """Concrete ``(base[d], n_shift)`` covering every remnant-mass shift.
 
     Must be called with a concrete grid (outside ``jit``).  The result does not
@@ -131,7 +140,7 @@ def remnant_shift_range(grid, orientation=None) -> tuple[np.ndarray, int]:
     step = np.diff(log_m)
     if not np.allclose(step, step.mean(), rtol=1e-3):
         raise ValueError("the scale-invariant solver needs a grid uniform in log m")
-    maps, quad = _class_maps(grid, orientation, "none")
+    maps, quad = _class_maps(grid, orientation, "none", radiated_mass)
     growth = jax.jit(lambda pt: (lambda g: (g.min((1, 2)), g.max((1, 2))))(maps(pt)[0]))
     # M_rem sees only the polar angles, so skip repeats over the azimuth.
     polar = np.unique(np.asarray(quad)[:, :2], axis=0)
@@ -152,6 +161,7 @@ def build_pair_tables(
     w_over_v_esc: float = 1.0,
     shift_range: Optional[tuple[np.ndarray, int]] = None,
     recoil: str = "published",
+    radiated_mass: str = "published",
 ) -> PairTables:
     """Build :class:`PairTables`; traceable in ``v_esc`` and the orientation.
 
@@ -161,13 +171,14 @@ def build_pair_tables(
     ``recoil`` is "published", "legacy" (the kicks of :mod:`response.implicit`) or "none"
     (keep every remnant).  ``retention_kind`` and ``w_over_v_esc`` apply only to legacy kicks
     of tilted spins; published kicks are averaged over the merger phase instead.
+    ``radiated_mass`` is "published" or "legacy".
     """
     if retention_kind not in ("heaviside", "sigmoid"):
         raise ValueError(f"Unknown retention_kind {retention_kind!r}")
-    base, n_shift = shift_range or remnant_shift_range(grid, orientation)
+    base, n_shift = shift_range or remnant_shift_range(grid, orientation, radiated_mass)
     base = jnp.asarray(base)
     N, Nc = grid.m.size, grid.chi.size
-    maps, quad = _class_maps(grid, orientation, recoil)
+    maps, quad = _class_maps(grid, orientation, recoil, radiated_mass)
     v_esc = jnp.asarray(v_esc)
     d, j1, j2 = jnp.meshgrid(jnp.arange(N), jnp.arange(Nc), jnp.arange(Nc), indexing="ij")
     pair = j1 * Nc + j2
@@ -321,6 +332,7 @@ def solve_scaled_fixed_point(
     adjoint_tol: float = 1e-8,
     legacy_edges: bool = False,
     recoil: str = "published",
+    radiated_mass: str = "published",
 ) -> ImplicitSolveResult:
     """Counterpart of :func:`response.implicit.solve_implicit_fixed_point`.
 
@@ -336,6 +348,7 @@ def solve_scaled_fixed_point(
             retention_kind=response.retention_kind,
             w_over_v_esc=response.w_over_v_esc,
             recoil=recoil,
+            radiated_mass=radiated_mass,
         )
     p = make_problem(response, epsilon, tables, legacy_edges=legacy_edges)
     N, n_iter, diff = _make_solver(max_iter, tol, adjoint_tol)(p)

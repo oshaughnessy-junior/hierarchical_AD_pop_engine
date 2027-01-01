@@ -40,7 +40,7 @@ from jax.scipy.stats import norm
 from ..contracts import EnvBatch, MergerAtoms
 from ..remnants.kick_vector import v_kick_vec
 from ..remnants.mass import M_rem
-from ..remnants.published import recoil_components, retention_probability
+from ..remnants.published import radiated_fraction, recoil_components, retention_probability
 from ..remnants.spin_vector import chi_rem_vec
 from .settings import CascadeSettings, kernel_K
 
@@ -112,6 +112,7 @@ class PairFlowSolver(eqx.Module):
     #: "published" or "legacy" (see :mod:`..remnants.published`), or "none" to keep every
     #: remnant whatever ``v_esc`` is.
     recoil: str = eqx.field(static=True, default="published")
+    radiated_mass: str = eqx.field(static=True, default="published")
     #: Only the single-kernel options are supported.
     settings: CascadeSettings = CascadeSettings()
     #: Use the same random numbers in every environment. Results are then smooth
@@ -121,6 +122,8 @@ class PairFlowSolver(eqx.Module):
     def __check_init__(self):
         if self.recoil not in ("published", "legacy", "none"):
             raise ValueError("recoil must be 'published', 'legacy' or 'none'")
+        if self.radiated_mass not in ("published", "legacy"):
+            raise ValueError("radiated_mass must be 'published' or 'legacy'")
         s = self.settings
         if s.exchange_mode or s.sumk_on or s.driven_mode or s.kernel_2g_on or s.segregation_n:
             raise NotImplementedError(
@@ -182,7 +185,10 @@ class PairFlowSolver(eqx.Module):
             s2 = (c2 * sin2 * jnp.cos(tilt[2]), c2 * sin2 * jnp.sin(tilt[2]), c2 * tilt[1])
         v1, v2 = jnp.stack(s1, -1), jnp.stack(s2, -1)
         spin = jnp.sqrt(jnp.sum(chi_rem_vec(m1, m2, v1, v2) ** 2, -1) + 1e-24)
-        mass = M_rem(m1, m2, s1[2], s2[2])
+        if self.radiated_mass == "published":
+            mass = (m1 + m2) * (1 - radiated_fraction(q, s1[2], s2[2]))
+        else:
+            mass = M_rem(m1, m2, s1[2], s2[2])
         if self.recoil == "none":
             keep = jnp.ones_like(mass)
         elif self.recoil == "published":

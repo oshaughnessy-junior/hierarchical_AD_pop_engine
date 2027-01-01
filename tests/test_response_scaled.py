@@ -15,7 +15,7 @@ from hierarchical_ad_pop_engine.response import implicit, scaled  # noqa: E402
 from hierarchical_ad_pop_engine.response.coagulation import build_gaussian_coagulation  # noqa: E402
 from hierarchical_ad_pop_engine.spin_orientation import Aligned, Fisher, Isotropic  # noqa: E402
 
-LEGACY = {"recoil": "legacy"}
+LEGACY = {"recoil": "legacy", "radiated_mass": "legacy"}
 GRID = BinaryGrid.default(m_min=5.0, m_max=200.0, n_m=24, n_chi=8)
 
 
