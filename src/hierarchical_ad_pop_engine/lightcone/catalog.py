@@ -38,7 +38,7 @@ def draw_catalog(
         return jnp.cumsum(rate if pdet is None else rate * pdet(atoms, z))
 
     picks, redshifts = [], []
-    for i in range(n_shells):
+    for i in range(n_shells if atoms.m1.size else 0):
         cumulative = np.asarray(shell(jnp.asarray((i + 0.5) * dz)), dtype=float)
         n = rng.poisson(cumulative[-1] * dz * t_obs)
         if n:

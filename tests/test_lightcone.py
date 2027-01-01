@@ -347,3 +347,24 @@ def test_peak_rate_has_its_maximum_at_z_peak():
     rate = LogNormalPeakRate(log_peak=1.0, z_peak=3.2, width=1.0)
     z = jnp.linspace(0.0, 8.0, 801)
     assert float(z[jnp.argmax(rate.log_rate(z))]) == pytest.approx(3.2, abs=0.01)
+
+
+def test_unsupported_nodes_do_not_poison_likelihood_gradient():
+    env = make_env([100.])
+    atoms = make_atoms([0.], [0.])
+
+    def likelihood(x):
+        def like(a, z):
+            return jnp.where(z < 1, x, -jnp.inf) * jnp.ones((1, 1))
+
+        return LightCone(ConstantRate(0.)).log_likelihood(atoms, env, like)
+
+    assert float(jax.grad(likelihood)(0.)) == pytest.approx(1.)
+
+
+def test_no_delay_respects_formation_start_and_empty_catalog():
+    cone = LightCone(ConstantRate(0.), delays=False, z_start=1.)
+    env = make_env([100.])
+    assert jnp.isneginf(cone.log_rate(make_atoms([0.], [0.]), env, 2.)).all()
+    catalog = draw_catalog(cone, make_atoms([], []), env, seed=0)
+    assert all(len(x) == 0 for x in catalog.values())
