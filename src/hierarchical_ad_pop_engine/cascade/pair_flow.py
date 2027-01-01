@@ -99,7 +99,10 @@ class PairFlowSolver(eqx.Module):
     n_seed: int = eqx.field(static=True, default=512)
     n_steps: int = eqx.field(static=True, default=96)
     #: Remnants and atoms kept per step; there are ``n_steps * births`` atoms. With 32
-    #: births, 96 steps follow the cascade to a depletion of 0.95.
+    #: births, 96 steps follow the cascade to a depletion of 0.95. Raise ``n_steps`` if
+    #: the report's ``max_capped`` exceeds about 0.01: with a pairing law that steps up
+    #: 20-fold in mass it is 0.06, and mergers above 60 solar masses are 4 to 10% too many
+    #: at 96 steps but right at 384.
     births: int = eqx.field(static=True, default=32)
     #: Stop at this fraction of black holes used up, in place of ``t_max``. Ages are still
     #: in Gyr.
