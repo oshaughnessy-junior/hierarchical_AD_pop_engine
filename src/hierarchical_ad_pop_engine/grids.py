@@ -196,6 +196,15 @@ def clustered_chi_nodes(
     return jnp.asarray(nodes)
 
 
+def _mass_nodes(m_min: float, m_max: float, n_m: int) -> Array:
+    """Log-spaced masses whose end nodes equal ``m_min`` and ``m_max`` exactly.
+
+    ``geomspace`` alone can put the first node one rounding step below ``m_min``,
+    where a natal density truncated at ``m_min`` is zero.
+    """
+    return jnp.geomspace(m_min, m_max, n_m).at[0].set(m_min).at[-1].set(m_max)
+
+
 class BinaryGrid(eqx.Module):
     """Fixed grid over (m, χ) for storing per-generation densities n_k(m, χ).
 
@@ -226,7 +235,7 @@ class BinaryGrid(eqx.Module):
         offset (1e-3) is well below the resolution of any realistic spin
         measurement and propagates negligible bias.
         """
-        m = jnp.geomspace(m_min, m_max, n_m)
+        m = _mass_nodes(m_min, m_max, n_m)
         chi = jnp.linspace(chi_min, chi_max, n_chi)
         return cls(m=m, chi=chi, log_m=jnp.log(m))
 
@@ -260,7 +269,7 @@ class BinaryGrid(eqx.Module):
         a drop-in for any call site that takes a ``grid=`` argument
         (including the gwkokab bridge's ``make_coagulation_dist_fn``).
         """
-        m = jnp.geomspace(m_min, m_max, n_m)
+        m = _mass_nodes(m_min, m_max, n_m)
         chi = clustered_chi_nodes(
             n_chi=n_chi,
             chi_min=chi_min,
