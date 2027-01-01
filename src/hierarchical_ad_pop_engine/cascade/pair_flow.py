@@ -23,6 +23,13 @@ key. ``follow_flow=False`` draws both uniformly. The random numbers then do not 
 ``theta`` or the environment, and the gradient is the derivative of the function computed,
 but the scatter is up to five times larger and the cascade fails beyond a depletion of
 about 0.85 without ejection, where few slots still hold anything.
+
+The equations describe the average environment. They fail when rare heavy holes, present in
+few environments, would take most encounters of the average one. With the pairing ``(m1 +
+m2)^7 q^2``, a fixed ``event_rate`` and ``mass_bins=16``, averages agree with an exact
+simulation for escape speeds of 60 to 120 km/s. Single environments run away in 0 of 768
+runs at 100 km/s, 1 of 960 at 120 and 1 of 64 at 140, and results are wrong above 180. The
+``max_capped`` of such an environment is close to 1. Use an exact solver there.
 """
 
 from __future__ import annotations
@@ -94,9 +101,11 @@ class PairFlowSolver(eqx.Module):
 
     Three more describe black holes that leave without merging, and need ``t_max``:
     ``loss_per_merger`` is the mean number ejected unmerged per merger, each the lighter
-    member of a pair; where ``steady`` is 1 the pair rate is multiplied by ``N(0) / N(t)``;
-    ``inside`` is the probability that a merger happens in the environment, since the
-    others leave no remnant. Unmerged losses count in ``CascadeReport.depletion``.
+    member of a pair; ``event_rate`` is the number of encounters, mergers and ejections
+    together, per Gyr and black hole present, and replaces ``log_rate_const``, so the
+    pairing only decides who meets; ``inside`` is the probability that a merger happens in
+    the environment, since the others leave no remnant. Unmerged losses count in
+    ``CascadeReport.depletion``.
     """
 
     log_natal_mass: Callable = eqx.field(static=True, default=gaussian_natal)
@@ -107,8 +116,8 @@ class PairFlowSolver(eqx.Module):
     #: Remnants and atoms kept per step; there are ``n_steps * births`` atoms. With 32
     #: births, 96 steps follow the cascade to a depletion of 0.95. Raise ``n_steps`` if
     #: the report's ``max_capped`` exceeds about 0.01: with a pairing law that steps up
-    #: 20-fold in mass it is 0.06, and mergers above 60 solar masses are 4 to 10% too many
-    #: at 96 steps but right at 384.
+    #: 20-fold in mass, mergers above 60 solar masses are 4 to 12% too many at 96 steps but
+    #: right at 192.
     births: int = eqx.field(static=True, default=32)
     #: Stop at this fraction of black holes used up, in place of ``t_max``. Ages are still
     #: in Gyr.
@@ -118,6 +127,9 @@ class PairFlowSolver(eqx.Module):
     pairing: Optional[Callable] = eqx.field(static=True, default=None)
     #: Draw partners by occupancy and births by flow, not uniformly; see the module text.
     follow_flow: bool = eqx.field(static=True, default=True)
+    #: If positive, draw partners by occupancy times the pairing rate, with slots grouped in
+    #: this many mass bins. Steep pairing laws need it; about 16 bins are enough.
+    mass_bins: int = eqx.field(static=True, default=0)
     #: Partners tried by each slot per step, each a cheap array operation.
     partners: int = eqx.field(static=True, default=1)
     #: Spin-orientation model, or None for aligned spins.
@@ -159,7 +171,7 @@ class PairFlowSolver(eqx.Module):
         row = (env.v_esc, env.n_bh, env.log_rate_const, env.extras)
         if self.depletion is not None and "t_expand" in env.extras:
             raise NotImplementedError("t_expand needs the clock, not a depletion target")
-        losses = {"loss_per_merger", "steady", "inside"} & set(env.extras)
+        losses = {"loss_per_merger", "event_rate", "inside"} & set(env.extras)
         if self.depletion is not None and losses:
             raise NotImplementedError(f"{sorted(losses)} need the clock, not a depletion target")
         if self.common_draws:
@@ -255,7 +267,7 @@ class PairFlowSolver(eqx.Module):
                 return self.pairing(theta, heavy, light)
             return kernel_K(heavy, light, theta["kernel_a"], theta["kernel_b"], self.settings)
 
-        loss, steady = extras.get("loss_per_merger"), extras.get("steady")
+        loss, event_rate = extras.get("loss_per_merger"), extras.get("event_rate")
         # Steps of equal fractional depletion for a pool that decays as 1 / (1 + t / tau).
         partner = jax.random.permutation(jax.random.PRNGKey(0), m0)
         mean_k = jnp.mean(pair_rate(jnp.maximum(m0, partner), jnp.minimum(m0, partner)))
@@ -266,9 +278,9 @@ class PairFlowSolver(eqx.Module):
         t_exp = extras.get("t_expand")
         s_max = self.t_max if t_exp is None else t_exp * jnp.log1p(self.t_max / t_exp)
         edges = tau * jnp.expm1(jnp.linspace(0.0, 1.0, t + 1) * jnp.log1p(s_max / tau))
-        if steady is not None:
+        if event_rate is not None:
             # The pool then decays exponentially.
-            edges = jnp.where(steady > 0, jnp.linspace(0.0, 1.0, t + 1) * s_max, edges)
+            edges = jnp.linspace(0.0, 1.0, t + 1) * s_max
         width = jnp.diff(edges)
         # Length of the previous step over this one.
         previous = jnp.concatenate([jnp.zeros(1), width[:-1]]) / width
@@ -289,7 +301,27 @@ class PairFlowSolver(eqx.Module):
             # irrational stride spreads neighbours out: later generations sit together.
             stride = (jnp.arange(1, self.partners + 1) * 0.6180339887498949) % 1.0
             place = (slot * stride[:, None] + u_shift[:, None]) % 1.0
-            if self.follow_flow:
+            if self.follow_flow and self.mass_bins:
+                # As below, with one table per bin of the slot's own mass.
+                held, mass = jax.lax.stop_gradient((occ, m))
+                x = jnp.log(mass / lo) / jnp.log(1.001 * jnp.max(mass) / lo) * self.mass_bins
+                row = jnp.clip(jnp.floor(x).astype(int), 0, self.mass_bins - 1)
+                x = (jnp.arange(self.mass_bins) + 0.5) / self.mass_bins
+                centre = (lo * (1.001 * jnp.max(mass) / lo) ** x)[:, None]
+                weight = pair_rate(jnp.maximum(centre, mass), jnp.minimum(centre, mass))
+                weight = jax.lax.stop_gradient(jnp.broadcast_to(weight, (self.mass_bins, slots)))
+                mean = jnp.sum(held * weight, 1, keepdims=True) / jnp.sum(held)
+                # The constant part covers partners that the bin centre would never meet.
+                weight = held * (weight / jnp.maximum(mean, 1e-300) + 0.1)
+                cdf = jnp.cumsum(weight, 1)
+                end = jnp.ceil(cdf / cdf[:, -1:] * slots - u_table).astype(int)
+                rows = jnp.arange(self.mass_bins)[:, None]
+                table = jnp.zeros((self.mass_bins, slots + 1), int).at[rows, end].add(1)
+                table = jnp.minimum(jnp.cumsum(table, 1)[:, :slots], in_use - 1)
+                at = jnp.minimum(jnp.floor(place * slots).astype(int), slots - 1)
+                partner = table[row, at]
+                chance = weight[row, partner] / cdf[row, -1]
+            elif self.follow_flow:
                 held = jax.lax.stop_gradient(occ)
                 cdf = jnp.cumsum(held)
                 # A table that lists each slot in proportion to what it holds.
@@ -317,6 +349,11 @@ class PairFlowSolver(eqx.Module):
                     lighter = m < m[partner]
                     own = delta * (1 + loss * lighter)
                     other = delta * (1 + loss * ~lighter)
+                if self.follow_flow:
+                    # Each slot pays for its own draws twice and nothing as a partner. That
+                    # is the same on average, and a slot that holds little is never asked
+                    # for more than it has.
+                    return 2 * jnp.sum(own, 0)
                 return jnp.sum(own, 0) + jnp.zeros(slots).at[partner].add(other)
 
             # A stratified uniform subset of the pairs tried.
@@ -350,18 +387,18 @@ class PairFlowSolver(eqx.Module):
                 # The holes present react with fewer and fewer: make dn/dt = -2 c n^2 exact.
                 gone = 2 if loss is None else 2 + loss  # black holes used per merger
                 amount = rate * dt / (1 + gone * rate * dt * speed / before)
-                if steady is not None:
-                    full = rate * dt * n / before
+                if event_rate is not None:
                     share_kept = delta[picked] / odds
                     kept = jnp.sum(keep * share_kept) / jnp.maximum(jnp.sum(share_kept), 1e-30)
-                    fall = jnp.maximum((gone + kept) * full * speed / before, 1e-12)
-                    amount = jnp.where(steady > 0, full * -jnp.expm1(-fall) / fall, amount)
+                    mergers = event_rate * dt / (gone - 1)  # per black hole present
+                    fall = jnp.maximum((gone - kept) * mergers, 1e-12)
+                    amount = mergers * before / speed * -jnp.expm1(-fall) / fall
             delta = amount * delta
             asked = jnp.sum(delta)
             want = consumed(delta)
             over = want > occ
             fit = jnp.where(over, occ / jnp.where(over, want, 1.0), 1.0)
-            delta = delta * jnp.minimum(fit, fit[partner])
+            delta = delta * (fit if self.follow_flow else jnp.minimum(fit, fit[partner]))
             if loss is None:
                 asked = jnp.sum(want) / 2
             capped = 1 - jnp.sum(delta) / jnp.maximum(asked, 1e-30)
