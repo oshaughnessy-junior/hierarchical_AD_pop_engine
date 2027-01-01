@@ -11,6 +11,7 @@ from .environments import (
     EnvironmentPopulation,
     LogNormal,
     PowerLaw,
+    cmc_cluster_batch,
     star_cluster_batch,
 )
 from .formation import LogNormalPeakRate, MadauRate
@@ -27,6 +28,7 @@ __all__ = [
     "PowerLaw",
     "ThinnedBank",
     "check_thinning",
+    "cmc_cluster_batch",
     "draw_catalog",
     "grid_log_q",
     "star_cluster_batch",

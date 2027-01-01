@@ -9,6 +9,17 @@ If ``extras["t_expand"]`` is present the environment expands while it evolves, w
 ``tau = 1 + t/t_expand``: the escape speed falls as ``tau^(-1/3)`` and the encounter
 rate as ``tau^(-1)``. Remnants stay when their recoil is below the current escape speed.
 
+Three optional entries of ``extras`` describe black holes that leave without merging:
+
+* ``loss_per_merger``: mean number of black holes ejected unmerged for each merger. An
+  encounter then ends in the ejection of its lighter member, as in binary-single
+  encounters, with probability ``loss / (1 + loss)``. The merger rate at a given pool is unchanged.
+* ``steady``: where 1, the pair rate is multiplied by ``N(0) / N(t)``, so each black hole
+  meets others at a rate that does not fall as the pool empties. This is what a cluster
+  core that supplies a fixed heat flux does. Where 0, encounters are two-body.
+* ``inside``: probability that a merger happens in the cluster. A binary that merges after
+  it was ejected leaves no remnant behind. Its merger is dated at the ejection.
+
 The output is a fixed bank. It is not differentiable in ``theta``; gradients reach the
 environment distribution, formation history and cosmology through the light cone.
 """
@@ -93,6 +104,9 @@ class ClockedCoagulation(eqx.Module):
         rate_const = jnp.exp(log_rate_const) * scale
         # Work in the operational time s with ds = dt/tau, where the rate is constant.
         t_exp = extras.get("t_expand")
+        loss = jnp.asarray(extras.get("loss_per_merger", 0.0))
+        steady = jnp.asarray(extras.get("steady", 0.0))
+        inside = jnp.asarray(extras.get("inside", 1.0))
         s_max = self.t_max if t_exp is None else t_exp * jnp.log1p(self.t_max / t_exp)
         active = jnp.arange(size) < n0
         m_lo = jnp.min(jnp.where(active, m, jnp.inf))
@@ -116,16 +130,19 @@ class ClockedCoagulation(eqx.Module):
             return (state["n"] >= 2) & (state["s"] < s_max)
 
         def attempt(state):
-            key, k_s, k_i, k_j, k_u, k_spin, k_phase = jax.random.split(state["key"], 7)
+            keys = jax.random.split(state["key"], 9)
+            key, k_s, k_i, k_j, k_u, k_spin, k_phase, k_loss, k_in = keys
             n, m, chi, gen = state["n"], state["m"], state["chi"], state["gen"]
             log_kmax = log_k_max(state["m_hi"])
-            total = 0.5 * rate_const * jnp.exp(log_kmax) * n * (n - 1.0)
+            total = 0.5 * rate_const * jnp.exp(log_kmax) * n * (n - 1.0) * (1.0 + loss)
+            total = total * jnp.where(steady > 0, n0 / n, 1.0)
             s = state["s"] + jax.random.exponential(k_s) / total
             i = jax.random.randint(k_i, (), 0, n)
             j = jax.random.randint(k_j, (), 0, n - 1)
             j = jnp.where(j >= i, j + 1, j)
             log_k = log_pairing_kernel(m[i], m[j], a, b)
             hit = (jnp.log(jax.random.uniform(k_u)) < log_k - log_kmax) & (s < s_max)
+            merged = hit & (jax.random.uniform(k_loss) * (1.0 + loss) < 1.0)
 
             # Heavier black hole first, as the remnant fits require.
             big, small = jnp.where(m[i] >= m[j], i, j), jnp.where(m[i] >= m[j], j, i)
@@ -137,6 +154,7 @@ class ClockedCoagulation(eqx.Module):
             phase = jnp.pi * jax.random.uniform(k_phase)
             kick = recoil_speed(*recoil_components(q, spins[0], spins[1]), phase)
             kept = (kick < v_now) | (not self.ejection)
+            kept = kept & (jax.random.uniform(k_in) < inside)
             radiated = radiated_fraction(q, spins[0, 2], spins[1, 2])
             m_new = (m[big] + m[small]) * (1.0 - radiated)
             remnant_spin = chi_rem_vec(m[big], m[small], spins[0], spins[1])
@@ -152,6 +170,10 @@ class ClockedCoagulation(eqx.Module):
                 x = x.at[hi].set(x[n - 1])
                 return jnp.where(kept, x.at[lo].set(new), x.at[lo].set(x[n - 2]))
 
+            def advance(x, new):
+                x_lost = x.at[small].set(x[n - 1])
+                return jnp.where(merged, compact(x, new), jnp.where(hit, x_lost, x))
+
             e = state["events"]
             record = dict(
                 m1=m[big], m2=m[small],
@@ -162,17 +184,17 @@ class ClockedCoagulation(eqx.Module):
             )
             out = state["out"]
             out = MergerAtoms(**{
-                f: getattr(out, f).at[e].set(jnp.where(hit, v, getattr(out, f)[e]))
+                f: getattr(out, f).at[e].set(jnp.where(merged, v, getattr(out, f)[e]))
                 for f, v in record.items()
             })
             return dict(
                 key=key, s=s, out=out,
-                n=jnp.where(hit, n - 2 + kept, n),
-                m=jnp.where(hit, compact(m, m_new), m),
-                chi=jnp.where(hit, compact(chi, chi_new), chi),
-                gen=jnp.where(hit, compact(gen, gen_new), gen),
-                m_hi=jnp.where(hit & kept, jnp.maximum(state["m_hi"], m_new), state["m_hi"]),
-                events=e + hit,
+                n=jnp.where(merged, n - 2 + kept, n - hit),
+                m=advance(m, m_new),
+                chi=advance(chi, chi_new),
+                gen=advance(gen, gen_new),
+                m_hi=jnp.where(merged & kept, jnp.maximum(state["m_hi"], m_new), state["m_hi"]),
+                events=e + merged,
             )
 
         state = dict(key=k_run, s=jnp.asarray(0.0), n=n0, m=m, chi=chi,

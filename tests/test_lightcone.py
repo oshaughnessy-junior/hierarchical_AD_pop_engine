@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from scipy.integrate import quad
 
+from hierarchical_ad_pop_engine.cascade.pair_flow import PairFlowSolver, powerlaw_natal
 from hierarchical_ad_pop_engine.contracts import EnvBatch, MergerAtoms, check_atoms, flatten
 from hierarchical_ad_pop_engine.lightcone import (
     ClockedCoagulation,
@@ -17,6 +18,7 @@ from hierarchical_ad_pop_engine.lightcone import (
     LogNormalPeakRate,
     MadauRate,
     PowerLaw,
+    cmc_cluster_batch,
     draw_catalog,
     grid_log_q,
     star_cluster_batch,
@@ -347,3 +349,42 @@ def test_peak_rate_has_its_maximum_at_z_peak():
     rate = LogNormalPeakRate(log_peak=1.0, z_peak=3.2, width=1.0)
     z = jnp.linspace(0.0, 8.0, 801)
     assert float(z[jnp.argmax(rate.log_rate(z))]) == pytest.approx(3.2, abs=0.01)
+
+
+def test_loss_and_steady_rate_match_the_mean_field():
+    # Constant kernel, every remnant kept: dN/dt = -(1 + loss) R with R = rate N0 N / 2,
+    # so N decays exponentially and mergers are (N0 - N) / (1 + loss).
+    env = cluster_env(300, 1e9, 200.0, 0.002, loss_per_merger=3.0, steady=1.0)
+    atoms = ClockedCoagulation(n_max=200).solve(THETA, env, jax.random.PRNGKey(0))
+    check_atoms(atoms, env)
+    for t in (1.0, 5.0, 13.0):
+        per_env = np.sum(np.where(atoms.age < t, np.exp(atoms.log_w), 0.0), axis=1)
+        expected = 200 * (1 - np.exp(-4 * 0.5 * 0.002 * 200 * t)) / 4
+        err = per_env.std() / np.sqrt(len(per_env))
+        assert abs(per_env.mean() - expected) < 4 * err + 0.3
+
+
+def test_mergers_outside_leave_no_remnants():
+    solver = ClockedCoagulation(n_max=100)
+    env = cluster_env(50, 1e9, 100.0, 1.0, inside=0.0)
+    atoms = flatten(solver.solve(THETA, env, jax.random.PRNGKey(0)))
+    live = np.isfinite(atoms.log_w)
+    assert live.sum() > 50 * 45 and np.all(atoms.gen1[live] == 1)
+
+
+def test_cmc_cluster_batch_counts():
+    # Flat kernel. Mergers are close to (black holes removed) / (lost per merger).
+    env = cmc_cluster_batch(jnp.full(100, 4.85e5), jnp.full(100, 0.81), jnp.zeros(100))
+    atoms = ClockedCoagulation(n_max=1024).solve(
+        dict(THETA, kernel_a=0.0, kernel_b=0.0), env, jax.random.PRNGKey(0))
+    t_exp, t_rh = float(env.extras["t_expand"][0]), float(env.extras["t_rh"][0])
+    left = np.exp(-0.151 * t_exp * np.log1p(13.8 / t_exp) / t_rh)
+    lost = float(env.extras["loss_per_merger"][0]) + 1.5
+    expected = float(env.n_bh[0]) * (1 - left) / lost
+    assert np.exp(atoms.log_w).sum(1).mean() == pytest.approx(expected, rel=0.1)
+
+
+def test_production_solver_refuses_a_loss_it_does_not_model():
+    env = cmc_cluster_batch(jnp.full(1, 5e5), jnp.ones(1), jnp.zeros(1))
+    with pytest.raises(NotImplementedError, match="loss_per_merger"):
+        PairFlowSolver(log_natal_mass=powerlaw_natal).solve(THETA, env, jax.random.PRNGKey(0))

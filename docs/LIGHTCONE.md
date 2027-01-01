@@ -109,14 +109,45 @@ environments per core hour for the total rate, but at most 1.5 times more above 
 where the number of sampled heavy mergers is the limit. Use 128, 8, 48 when the total rate
 and generation 2 are the target. Keep 512 seeds when the mass tail is.
 
+## Star clusters fitted to CMC
+
+`cmc_cluster_batch` adds the black holes that clusters eject unmerged. In 8 models of the
+CMC Cluster Catalog ([Kremer et al. 2020](https://arxiv.org/abs/1911.00018)), 70 to 95% of
+the black holes lost after 0.1 Gyr never merged. Its assumptions are:
+
+- Black holes leave at a rate `0.151 N / t_rh(t)`. This fits the counts better than a
+  two-body rate `~N^2` (log-likelihood higher by 35 with the same number of parameters).
+- One merger happens per `6.6 (v_esc / 100 km/s)^-1.16` black holes lost.
+- 47.5% of mergers happen inside the cluster. Only those can leave a remnant behind.
+- An unmerged ejection removes the lighter member of an encounter.
+
+**Range.** Metallicity 0.0002 only, 1.2e5 to 9.7e5 Msun, escape speeds 42 to 121 km/s.
+Denser clusters, where most mergers above 60 Msun form, are an extrapolation in every
+parameter, and `inside` should rise with escape speed there.
+
+**Quality.** Fitting seven models and predicting the eighth gives merger counts within 22%
+for five of the seven models with complete merger lists. The other two are 7 mergers seen
+for 15 predicted and 48 for 34. The eighth list has no ejected mergers and was left out of
+the count fit. Black-hole numbers are poor for the two smallest, densest clusters and up
+to 2.7 times low at late times in the largest.
+
+**Hierarchical mergers depend on the natal spins and masses you choose.** CMC assumes black
+holes are born without spin ([Rodriguez et al. 2022](https://arxiv.org/abs/2106.02643)).
+At least 8.9% of its mergers have a remnant parent. With zero natal spins and a natal slope
+of 0.6 (mean mass 19 Msun, against 16 to 22 in CMC after 0.1 Gyr), the model gives 7 to 11%,
+depending on the pairing kernel. With spins of about 0.1 it gives 4 to 5%, because more
+remnants are kicked out. This is a comparison, not a fit.
+
+`PairFlowSolver` does not model these losses and refuses such environments. Use
+`ClockedCoagulation`.
+
 ## Limits
 
 - Gradients with respect to natal masses, spins and the pairing kernel need
   `PairFlowSolver`. The reference solver is not differentiable in them.
 - The merger time is the encounter time. There is no gravitational-wave inspiral delay,
   no binary-single exchange and no ejected binaries that merge later.
-- `star_cluster_batch` is a scaling relation. Calibrate it against
-  cluster models before using absolute rates. `n_relax` sets only when mergers happen.
-  The model has no dynamical ejection of black holes that never merge, so with the default
-  `bh_per_msun`, which counts all black holes formed, it overpredicts the merger count.
+- `star_cluster_batch` is a scaling relation with no ejection of black holes that never
+  merge. It overpredicts merger counts by about 2.5 against CMC. Use `cmc_cluster_batch`
+  for absolute rates, within the range below.
 - Each atom is carried at every redshift node, so the cost is atoms times `n_z`.
