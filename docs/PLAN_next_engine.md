@@ -205,7 +205,7 @@ black holes should meet partners one at a time and the mean-field equations do n
 that. Use the clocked reference solver there. Plan the 500-model grid on this basis, and
 set its size with a small pilot first.
 
-## Merge order
+## Merge status
 
-PR 5 (this plan), then PR 7 (solvers), then PR 6 (light cone). PRs 2, 3 and 4 carry the
-base underneath them into `main`.
+PRs 5 (this plan), 7 (solvers) and 6 (light cone) are merged into
+`reassess-9d-repairs-20261210`. PRs 2, 3 and 4 still carry that branch into `main`.
