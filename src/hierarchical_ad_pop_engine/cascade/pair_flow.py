@@ -234,7 +234,7 @@ class PairFlowSolver(eqx.Module):
         m0 = _draw(self.log_natal_mass(theta, m_grid), m_grid, u_mass)
         chi0 = _draw(norm.logpdf(chi_grid, theta["chi_loc"], theta["chi_scale"]), chi_grid, u_spin)
         # Unused slots hold nothing; their filler mass keeps the kernel finite.
-        m = jnp.full(slots, lo).at[:n].set(m0)
+        m = jnp.full(slots, lo, dtype=m0.dtype).at[:n].set(m0)
         chi = jnp.zeros(slots).at[:n].set(chi0)
         occ = jnp.zeros(slots).at[:n].set(1.0)
         gen = jnp.ones(slots)
@@ -249,14 +249,16 @@ class PairFlowSolver(eqx.Module):
         # Steps of equal fractional depletion for a pool that decays as 1 / (1 + t / tau).
         partner = jax.random.permutation(jax.random.PRNGKey(0), m0)
         mean_k = jnp.mean(pair_rate(jnp.maximum(m0, partner), jnp.minimum(m0, partner)))
-        tau = 2.0 / (rate * n * mean_k)
+        # A dormant environment still needs a finite integration grid for padding.
+        frequency = rate * n * mean_k
+        tau = 2.0 / jnp.where(frequency > 0, frequency, 1.0)
         # With expansion, integrate in the time s with ds = dt / (1 + t / t_expand).
         t_exp = extras.get("t_expand")
         s_max = self.t_max if t_exp is None else t_exp * jnp.log1p(self.t_max / t_exp)
         edges = tau * jnp.expm1(jnp.linspace(0.0, 1.0, t + 1) * jnp.log1p(s_max / tau))
         width = jnp.diff(edges)
         # Length of the previous step over this one.
-        previous = jnp.concatenate([jnp.zeros(1), width[:-1]]) / width
+        previous = jnp.concatenate([jnp.zeros(1), width[:-1]]) / jnp.where(width > 0, width, 1.0)
         if self.depletion is not None:
             # The pool shrinks by a fixed factor per step, and each step finds its length.
             factor = (1 - self.depletion) ** (1 / t)
@@ -305,7 +307,7 @@ class PairFlowSolver(eqx.Module):
                 index = jnp.searchsorted(cdf, u_birth * cdf[-1], side="right")
                 index = jnp.minimum(index, per_slot.size - 1)
                 picked = (index % self.partners, index // self.partners)
-                odds = b * per_slot[index] / cdf[-1]
+                odds = b * per_slot[index] / jnp.where(cdf[-1] > 0, cdf[-1], 1.0)
             else:
                 picked = (round_, jnp.floor(u_birth * in_use).astype(int))
                 odds = b / (in_use * self.partners)
@@ -321,8 +323,10 @@ class PairFlowSolver(eqx.Module):
             if self.depletion is not None:
                 share_kept = delta[picked] / odds
                 share_kept = share_kept / jnp.maximum(jnp.sum(share_kept), 1e-30)
-                amount = (before - goal) / (speed * (2 - jnp.sum(keep * share_kept)))
-                dt = amount * (1 + 2 * amount * speed / before) / rate
+                active = (speed > 0) & (rate > 0)
+                loss = speed * (2 - jnp.sum(keep * share_kept))
+                amount = jnp.where(active, before - goal, 0.0) / jnp.where(active, loss, 1.0)
+                dt = amount * (1 + 2 * amount * speed / before) / jnp.where(active, rate, 1.0)
             else:
                 # The holes present react with fewer and fewer: make dn/dt = -2 c n^2 exact.
                 amount = rate * dt / (1 + 2 * rate * dt * speed / before)
@@ -331,7 +335,8 @@ class PairFlowSolver(eqx.Module):
             over = want > occ
             fit = jnp.where(over, occ / jnp.where(over, want, 1.0), 1.0)
             delta = delta * jnp.minimum(fit, fit[partner])
-            capped = 1 - jnp.sum(delta) / jnp.maximum(jnp.sum(want) / 2, 1e-30)
+            requested = jnp.sum(want) / 2
+            capped = (requested - jnp.sum(delta)) / jnp.where(requested > 0, requested, 1.0)
             flow = delta[picked] / odds
             age = t0 + u_age * dt
             if t_exp is not None:

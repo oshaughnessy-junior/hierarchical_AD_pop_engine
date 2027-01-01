@@ -327,3 +327,15 @@ def test_fisher_tilts():
     expected = 1 / np.tanh(3.0) - 1 / 3.0
     assert float(atoms.cos_tilt1.mean()) == pytest.approx(expected, abs=0.02)
     assert float(atoms.cos_tilt2.mean()) == pytest.approx(expected, abs=0.02)
+
+
+@pytest.mark.parametrize("depletion", [None, 0.5])
+def test_dormant_environment(depletion):
+    solver = PairFlowSolver(n_seed=32, n_steps=4, births=4, depletion=depletion)
+    env = _env(100., rate=0.)
+    a, report = solver.solve_with_report(THETA | {"m_min": 5}, env, KEY)
+    check_atoms(a, env)
+    assert np.all(np.isneginf(a.log_w))
+    np.testing.assert_allclose(report.n_left, env.n_bh)
+    assert not report.max_capped.any()
+    assert np.any(np.asarray(a.m1) % 1 != 0)
