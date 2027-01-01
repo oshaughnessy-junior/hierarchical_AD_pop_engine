@@ -53,3 +53,12 @@ def test_retention_is_the_phase_average_of_a_step():
         expected = np.mean(speed < v_esc)
         assert float(retention_probability(*parts, v_esc)) == pytest.approx(expected, abs=1e-3)
     assert float(jax.grad(lambda v: retention_probability(*parts, v))(800.0)) > 0
+
+
+def test_unequal_mass_spin_derivative_at_zero():
+    def energy(x):
+        return radiated_fraction(0.2, x, 0.0)
+
+    h = 0.01
+    slope = (energy(h) - energy(-h)) / (2 * h)
+    assert float(jax.grad(energy)(0.0)) == pytest.approx(float(slope), rel=0.002)

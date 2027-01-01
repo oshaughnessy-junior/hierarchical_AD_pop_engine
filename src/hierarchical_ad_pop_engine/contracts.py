@@ -23,7 +23,6 @@ from typing import Optional, Protocol, runtime_checkable
 
 import equinox as eqx
 import jax
-import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
@@ -92,6 +91,8 @@ def flatten(atoms: MergerAtoms) -> MergerAtoms:
 def check_atoms(atoms: MergerAtoms, env: EnvBatch) -> None:
     """Raise ``ValueError`` if concrete atoms break the contract. For tests, not for jit."""
     shape = atoms.m1.shape
+    if len(shape) not in (1, 2) or (len(shape) == 2 and shape[0] != env.size):
+        raise ValueError("expected (E, S) or flat (A,) atom arrays")
     values = {
         f: np.asarray(getattr(atoms, f))
         for f in ("m1", "m2", "chi1", "chi2", "gen1", "gen2", "age", "log_w",
@@ -114,6 +115,8 @@ def check_atoms(atoms: MergerAtoms, env: EnvBatch) -> None:
     if not atoms.has_clock and np.any(values["age"] != 0):
         raise ValueError("age must be zero when has_clock is False")
     index = values["env_index"]
+    if not np.issubdtype(index.dtype, np.integer):
+        raise ValueError("env_index must contain integer indices")
     if np.any(index < 0) or np.any(index >= env.size):
         raise ValueError("env_index is outside the environment batch")
     if (atoms.cos_tilt1 is None) != (atoms.cos_tilt2 is None):
