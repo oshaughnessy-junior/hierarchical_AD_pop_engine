@@ -64,8 +64,8 @@ class CascadeReport(NamedTuple):
     #: ``n_steps`` or ``partners`` if it is not small.
     max_capped: Array
     #: For every atom, the fraction of the pool used up when it merges: one black hole per
-    #: kept remnant and two per ejected one. One run to a large depletion therefore also
-    #: gives every shallower one.
+    #: kept remnant, two per ejected one, and any unmerged losses. One run to a large
+    #: depletion therefore also gives every shallower one.
     depletion: Array
 
 
@@ -91,6 +91,12 @@ class PairFlowSolver(eqx.Module):
     ``m_max`` [solar masses] replaces ``theta["m_max"]``, and ``t_expand`` [Gyr] makes the
     environment expand with ``tau = 1 + t / t_expand``, so that the escape speed falls as
     ``tau ** (-1/3)`` and the merger rate as ``1 / tau``.
+
+    Three more describe black holes that leave without merging, and need ``t_max``:
+    ``loss_per_merger`` is the mean number ejected unmerged per merger, each the lighter
+    member of a pair; where ``steady`` is 1 the pair rate is multiplied by ``N(0) / N(t)``;
+    ``inside`` is the probability that a merger happens in the environment, since the
+    others leave no remnant. Unmerged losses count in ``CascadeReport.depletion``.
     """
 
     log_natal_mass: Callable = eqx.field(static=True, default=gaussian_natal)
@@ -153,6 +159,9 @@ class PairFlowSolver(eqx.Module):
         row = (env.v_esc, env.n_bh, env.log_rate_const, env.extras)
         if self.depletion is not None and "t_expand" in env.extras:
             raise NotImplementedError("t_expand needs the clock, not a depletion target")
+        losses = {"loss_per_merger", "steady", "inside"} & set(env.extras)
+        if self.depletion is not None and losses:
+            raise NotImplementedError(f"{sorted(losses)} need the clock, not a depletion target")
         if self.common_draws:
             shared, xs = self._randoms(key), (row, None)
         else:
@@ -246,14 +255,20 @@ class PairFlowSolver(eqx.Module):
                 return self.pairing(theta, heavy, light)
             return kernel_K(heavy, light, theta["kernel_a"], theta["kernel_b"], self.settings)
 
+        loss, steady = extras.get("loss_per_merger"), extras.get("steady")
         # Steps of equal fractional depletion for a pool that decays as 1 / (1 + t / tau).
         partner = jax.random.permutation(jax.random.PRNGKey(0), m0)
         mean_k = jnp.mean(pair_rate(jnp.maximum(m0, partner), jnp.minimum(m0, partner)))
         tau = 2.0 / (rate * n * mean_k)
+        if loss is not None:
+            tau = tau / (1 + loss)
         # With expansion, integrate in the time s with ds = dt / (1 + t / t_expand).
         t_exp = extras.get("t_expand")
         s_max = self.t_max if t_exp is None else t_exp * jnp.log1p(self.t_max / t_exp)
         edges = tau * jnp.expm1(jnp.linspace(0.0, 1.0, t + 1) * jnp.log1p(s_max / tau))
+        if steady is not None:
+            # The pool then decays exponentially.
+            edges = jnp.where(steady > 0, jnp.linspace(0.0, 1.0, t + 1) * s_max, edges)
         width = jnp.diff(edges)
         # Length of the previous step over this one.
         previous = jnp.concatenate([jnp.zeros(1), width[:-1]]) / width
@@ -296,7 +311,13 @@ class PairFlowSolver(eqx.Module):
             delta = jnp.where((slot < in_use) & (partner != slot), delta, 0.0)
 
             def consumed(delta):
-                return jnp.sum(delta, 0) + jnp.zeros(slots).at[partner].add(delta)
+                own = other = delta
+                if loss is not None:
+                    # Unmerged ejections take the lighter member of the pair.
+                    lighter = m < m[partner]
+                    own = delta * (1 + loss * lighter)
+                    other = delta * (1 + loss * ~lighter)
+                return jnp.sum(own, 0) + jnp.zeros(slots).at[partner].add(other)
 
             # A stratified uniform subset of the pairs tried.
             if self.follow_flow:
@@ -317,6 +338,8 @@ class PairFlowSolver(eqx.Module):
             if t_exp is not None:
                 v_now = v_esc * jnp.exp(-(t0 + u_age * dt) / (3 * t_exp))
             mass, spin, keep = self._remnant(m1, m2, c1, c2, tilt, v_now)
+            if "inside" in extras:
+                keep = keep * extras["inside"]
             before, speed = jnp.sum(occ), jnp.sum(delta)
             if self.depletion is not None:
                 share_kept = delta[picked] / odds
@@ -325,13 +348,23 @@ class PairFlowSolver(eqx.Module):
                 dt = amount * (1 + 2 * amount * speed / before) / rate
             else:
                 # The holes present react with fewer and fewer: make dn/dt = -2 c n^2 exact.
-                amount = rate * dt / (1 + 2 * rate * dt * speed / before)
+                gone = 2 if loss is None else 2 + loss  # black holes used per merger
+                amount = rate * dt / (1 + gone * rate * dt * speed / before)
+                if steady is not None:
+                    full = rate * dt * n / before
+                    share_kept = delta[picked] / odds
+                    kept = jnp.sum(keep * share_kept) / jnp.maximum(jnp.sum(share_kept), 1e-30)
+                    fall = jnp.maximum((gone + kept) * full * speed / before, 1e-12)
+                    amount = jnp.where(steady > 0, full * -jnp.expm1(-fall) / fall, amount)
             delta = amount * delta
+            asked = jnp.sum(delta)
             want = consumed(delta)
             over = want > occ
             fit = jnp.where(over, occ / jnp.where(over, want, 1.0), 1.0)
             delta = delta * jnp.minimum(fit, fit[partner])
-            capped = 1 - jnp.sum(delta) / jnp.maximum(jnp.sum(want) / 2, 1e-30)
+            if loss is None:
+                asked = jnp.sum(want) / 2
+            capped = 1 - jnp.sum(delta) / jnp.maximum(asked, 1e-30)
             flow = delta[picked] / odds
             age = t0 + u_age * dt
             if t_exp is not None:
