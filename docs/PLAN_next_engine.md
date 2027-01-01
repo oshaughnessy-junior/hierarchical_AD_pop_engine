@@ -90,6 +90,19 @@ The arrays and their rules are in `src/hierarchical_ad_pop_engine/contracts.py`.
 Only the solver work edits `red_team/backup_particle_mc.py`. Changes to
 `contracts.py` go through the plan.
 
+## Test baseline
+
+At d82632b, 517 engine tests pass, 9 fail, 6 are skipped and 8 fail as expected. All
+nine failures come from installed packages: six in `test_mc_distribution_log_prob.py`
+from Equinox 0.13.8, and three in `test_gwkokab_sampled_bridge.py` because the PyPI
+`gwkokab` lacks `inference.event_likelihoods`. Run `test_misalignment_invariants.py`
+alone on a 15 GB machine, and put `tests` on `PYTHONPATH` for
+`test_redteam_Nx_parity.py`.
+
+`tests/test_paper_engine_reference.py` holds the old cascade to outputs frozen at
+1059af0. Those outputs include its known errors, so they check refactoring, not
+physics.
+
 ## Milestones and how each is accepted
 
 1. **Same answers, explicit settings.** With the legacy remnant option, the solver
