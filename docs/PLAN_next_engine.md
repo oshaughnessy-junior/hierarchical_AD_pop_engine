@@ -211,15 +211,20 @@ solar masses, against 12.7% at 2048.
 A pilot with 12 models of 4,096 clusters each, on the clocked reference solver with `n_max`
 1024, replaces the 500-model estimate above. One model costs about 350 core seconds.
 
-- **Recommended:** 60 models of 12,000 clusters, about 17 core hours. That supports a
-  quadratic fit in six parameters. The choice is open.
+- **Recommended now:** 24 models of clusters at or below 213 km/s with `n_max` 1024, about
+  7 core hours.
+- **Later:** a smaller, separate set of faster clusters that follows every black hole, at
+  7.3 core seconds per cluster instead of 0.08. With `n_max` 1024 these clusters give 1.40 ±
+  0.10 times too many local mergers above 60 solar masses. The likely cause is one black
+  hole that grows without limit, at a rate set by the number of particles.
 - **Precision:** expect about 2% on the local share above 60 solar masses when clusters are
   drawn by escape speed. The pilot, without that, gave 6 to 9%.
 - **What changes between models:** the share with a remnant parent runs from 18 to 26% and
   the share above 60 solar masses from 1.6 to 2.3%. The total rate moves by under 0.3%.
 - **Main weakness:** 69% of the local rate above 60 solar masses comes from clusters faster
-  than 213 km/s, where nothing is calibrated. Three of the six parameters should vary that
-  physics. Check that fit, and the convergence in `n_max` there, on the first models.
+  than 213 km/s, where nothing is calibrated. That share comes from the pilot with `n_max`
+  1024, so it is probably too high. The fast set
+  must vary that physics, and a fit in those parameters is untested.
 
 Use the same clusters and seeds in every model. Changing cluster masses, radii or formation
 history needs no new runs.
