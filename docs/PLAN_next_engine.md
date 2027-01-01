@@ -40,6 +40,16 @@ New branches start from the third row. Pull requests 2, 3 and 4 bring d82632b in
    spin. Equal nonspinning masses radiate 1.7% of their mass, where published fits
    give about 4.8%. Escape speed acts only through recoil, so this must be settled
    before any fit to the spread of escape speeds.
+   The superkick phase is also fixed at its maximum, and the cross term between mass
+   asymmetry and aligned spin is missing.
+7. **The cascade needs four numerical repairs.**
+   - Natal importance weights bias later generations, so natal masses should be drawn
+     from the target distribution, or the weights carried through pairing correctly.
+   - Partly used particles merge too rarely.
+   - The default step limit can stop a deep cascade short without warning. It should
+     raise an error.
+   - The remnant-spin fit expects the heavier black hole first, and the aligned path
+     does not guarantee that.
 
 ## Design
 
