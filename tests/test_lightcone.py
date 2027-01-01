@@ -7,8 +7,10 @@ import numpy as np
 import pytest
 from scipy.integrate import quad
 
+from hierarchical_ad_pop_engine.cascade.pair_flow import PairFlowSolver, powerlaw_natal
 from hierarchical_ad_pop_engine.contracts import EnvBatch, MergerAtoms, check_atoms, flatten
 from hierarchical_ad_pop_engine.lightcone import (
+    CMC_PAIRING,
     ClockedCoagulation,
     EnvironmentPopulation,
     FlatLCDM,
@@ -17,10 +19,12 @@ from hierarchical_ad_pop_engine.lightcone import (
     LogNormalPeakRate,
     MadauRate,
     PowerLaw,
+    cmc_cluster_batch,
     draw_catalog,
     grid_log_q,
     star_cluster_batch,
 )
+from hierarchical_ad_pop_engine.spin_orientation import Isotropic
 from tests.reference import exact_cascade
 
 
@@ -349,6 +353,83 @@ def test_peak_rate_has_its_maximum_at_z_peak():
     assert float(z[jnp.argmax(rate.log_rate(z))]) == pytest.approx(3.2, abs=0.01)
 
 
+def test_loss_and_event_rate_match_the_mean_field():
+    # Every remnant kept: each encounter removes one black hole, so N decays at the event
+    # rate for any kernel, and mergers are (N0 - N) / (1 + loss).
+    theta = dict(THETA, kernel_a=6.0, kernel_b=2.0)
+    env = cluster_env(300, 1e9, 200.0, 1.0, loss_per_merger=3.0, event_rate=0.2)
+    atoms = ClockedCoagulation(n_max=200).solve(theta, env, jax.random.PRNGKey(0))
+    check_atoms(atoms, env)
+    for t in (1.0, 5.0, 13.0):
+        per_env = np.sum(np.where(atoms.age < t, np.exp(atoms.log_w), 0.0), axis=1)
+        expected = 200 * (1 - np.exp(-0.2 * t)) / 4
+        err = per_env.std() / np.sqrt(len(per_env))
+        assert abs(per_env.mean() - expected) < 4 * err + 0.3
+
+
+def test_mergers_outside_leave_no_remnants():
+    solver = ClockedCoagulation(n_max=100)
+    env = cluster_env(50, 1e9, 100.0, 1.0, inside=0.0)
+    atoms = flatten(solver.solve(THETA, env, jax.random.PRNGKey(0)))
+    live = np.isfinite(atoms.log_w)
+    assert live.sum() > 50 * 45 and np.all(atoms.gen1[live] == 1)
+
+
+def test_cmc_cluster_batch_counts():
+    # Mergers are close to (black holes removed) / (lost per merger).
+    env = cmc_cluster_batch(jnp.full(100, 4.85e5), jnp.full(100, 0.81), jnp.zeros(100))
+    atoms = ClockedCoagulation(n_max=1024).solve(
+        dict(THETA, **CMC_PAIRING), env, jax.random.PRNGKey(0))
+    t_exp, t_rh = float(env.extras["t_expand"][0]), float(env.extras["t_rh"][0])
+    left = np.exp(-0.151 * t_exp * np.log1p(13.8 / t_exp) / t_rh)
+    lost = float(env.extras["removed_per_merger"][0])
+    expected = float(env.n_bh[0]) * (1 - left) / lost
+    assert np.exp(atoms.log_w).sum(1).mean() == pytest.approx(expected, rel=0.1)
+
+
+def test_cmc_pairing_reproduces_the_remnant_share():
+    # CMC models with 1.6e6 stars, 1 pc, Z <= 0.002 (doi:10.5281/zenodo.20739155): 17.0%
+    # of mergers have a remnant parent. Natal spins are zero there.
+    theta = dict(THETA, alpha=0.6, m_max=40.5, chi_max=0.0, **CMC_PAIRING)
+    full = jnp.ones(12)
+    env = cmc_cluster_batch(0.603 * 1.6e6 * full, 0.82 * full, 0 * full, metallicity=6e-4)
+    atoms = ClockedCoagulation(n_max=768).solve(theta, env, jax.random.PRNGKey(0))
+    w = np.exp(atoms.log_w)
+    share = np.sum(w * (np.maximum(atoms.gen1, atoms.gen2) > 1)) / np.sum(w)
+    assert share == pytest.approx(0.17, rel=0.25)
+
+
+def test_cmc_merger_totals():
+    # Mean number of mergers in public CMC models (doi:10.5281/zenodo.20739155) with
+    # Z <= 0.002, from the mean-field solution of the fitted model.
+    stars = jnp.array([8e5, 1.6e6, 3.2e6])
+    env = cmc_cluster_batch(0.603 * stars, jnp.full(3, 0.82), jnp.zeros(3), metallicity=6e-4)
+    t_exp = env.extras["t_expand"]
+    left = jnp.exp(-0.151 * t_exp * jnp.log1p(13.8 / t_exp) / env.extras["t_rh"])
+    total = env.n_bh * (1 - left) / env.extras["removed_per_merger"]
+    np.testing.assert_allclose(total, [107, 284, 723], rtol=0.2)
+
+
+def test_production_solver_matches_the_clocked_solver_on_cmc_clusters():
+    # Small clusters, where the mean field is valid: 8e5 stars, 1 pc, 85 km/s.
+    theta = dict(THETA, alpha=0.6, m_max=40.5, chi_max=0.0, chi_loc=0.0, chi_scale=1e-3,
+                 **CMC_PAIRING)
+
+    def run(solver, n_env):
+        full = jnp.ones(n_env)
+        env = cmc_cluster_batch(0.603 * 8e5 * full, 0.82 * full, 0 * full, metallicity=6e-4)
+        atoms = solver.solve(theta, env, jax.random.PRNGKey(0))
+        w = np.exp(atoms.log_w)
+        later = np.sum(w * (np.maximum(atoms.gen1, atoms.gen2) > 1), axis=1)
+        rows = np.stack([w.sum(1), later], axis=1)
+        return rows.mean(0), rows.std(0) / np.sqrt(n_env)
+
+    flow, flow_err = run(PairFlowSolver(log_natal_mass=powerlaw_natal, t_max=13.8,
+                                        orientation=Isotropic.default(), mass_bins=16), 16)
+    exact, exact_err = run(ClockedCoagulation(n_max=1024), 48)
+    assert np.all(np.abs(flow - exact) < 4 * np.hypot(flow_err, exact_err) + 0.01 * exact)
+
+
 def test_unsupported_nodes_do_not_poison_likelihood_gradient():
     env = make_env([100.])
     atoms = make_atoms([0.], [0.])
@@ -368,3 +449,63 @@ def test_no_delay_respects_formation_start_and_empty_catalog():
     assert jnp.isneginf(cone.log_rate(make_atoms([0.], [0.]), env, 2.)).all()
     catalog = draw_catalog(cone, make_atoms([], []), env, seed=0)
     assert all(len(x) == 0 for x in catalog.values())
+
+
+def test_cmc_metallicity_and_reserved_inputs():
+    args = (jnp.full(2, 6.03e6), jnp.full(2, 1.64), jnp.zeros(2))
+    z = jnp.array([0.0002, 0.025])
+    extra = {"metallicity": z}
+    env = cmc_cluster_batch(*args, extras=extra)
+    direct = cmc_cluster_batch(*args, metallicity=z)
+    np.testing.assert_array_equal(env.extras["metallicity"], z)
+    d = env.extras["removed_per_merger"]
+    np.testing.assert_allclose(d, direct.extras["removed_per_merger"])
+    assert d[0] < d[1]
+    with pytest.raises(ValueError, match="only once"):
+        cmc_cluster_batch(*args, extras=extra, metallicity=z)
+    with pytest.raises(ValueError, match="event_rate"):
+        cmc_cluster_batch(*args, extras={"event_rate": z})
+
+
+def test_total_removal_budget_at_both_retention_extremes():
+    # At D=2 every other proposal merges. The rest remove a single hole if
+    # remnants stay and are null proposals if both parents are lost.
+    inside = jnp.repeat(jnp.array([0., 1.]), 80)
+    env = cluster_env(160, 1e9, 200., 1., inside=inside,
+                      removed_per_merger=2., removal_rate=0.3)
+    theta = dict(THETA, mu=20., sigma=4., chi_loc=0., chi_scale=0.1)
+    key = jax.random.PRNGKey(3)
+    expected = 100 * (1 - np.exp(-0.3 * 4))
+    for solver in (ClockedCoagulation(n_max=200, t_max=4.),
+                   PairFlowSolver(n_seed=128, births=16, n_steps=48, t_max=4.)):
+        if isinstance(solver, PairFlowSolver):
+            atoms, report = solver.solve_with_report(theta, env, key)
+            np.testing.assert_allclose(report.n_left.mean(), 200 - 2 * expected, rtol=0.02)
+        else:
+            atoms = solver.solve(theta, env, key)
+        check_atoms(atoms, env)
+        counts = np.exp(atoms.log_w).sum(1).reshape(2, -1)
+        np.testing.assert_allclose(counts.mean(1), expected, rtol=0.05)
+
+
+@pytest.mark.slow
+def test_cmc_high_escape_speed_resolution():
+    # Compare merger-weighted fractions, with independent clusters as sampling units.
+    theta = dict(THETA, alpha=0.6, m_max=40.5, chi_max=0., **CMC_PAIRING)
+    full = jnp.ones(64)
+    env = cmc_cluster_batch(6.03e6 * full, 1.64 * full, 0 * full, metallicity=6e-4)
+
+    def estimate(n, seed):
+        a = ClockedCoagulation(n_max=n).solve(theta, env, jax.random.PRNGKey(seed))
+        w = np.exp(a.log_w)
+        total = w.sum(1)
+        counts = np.stack([(w * mask).sum(1) for mask in (
+            np.maximum(a.gen1, a.gen2) > 1, a.m1 > 60)])
+        p = counts.sum(1) / total.sum()
+        residual = counts - p[:, None] * total
+        return p, residual.std(1, ddof=1) / (np.sqrt(env.size) * total.mean())
+
+    low, se_low = estimate(1024, 87)
+    high, se_high = estimate(2048, 88)
+    assert np.all(np.abs(low - high) < 4 * np.hypot(se_low, se_high))
+    np.testing.assert_allclose(high, [0.33, 0.13], atol=0.02)

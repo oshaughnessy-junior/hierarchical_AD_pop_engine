@@ -121,3 +121,13 @@ def check_atoms(atoms: MergerAtoms, env: EnvBatch) -> None:
         raise ValueError("env_index is outside the environment batch")
     if (atoms.cos_tilt1 is None) != (atoms.cos_tilt2 is None):
         raise ValueError("give both tilts or neither")
+
+
+def check_removal_fields(extras: dict) -> None:
+    """Reject incomplete or ambiguous clock conventions before tracing a solver."""
+    fields = {"removal_rate", "removed_per_merger"}
+    if fields & extras.keys():
+        if not fields <= extras.keys():
+            raise ValueError("removal_rate and removed_per_merger must be supplied together")
+        if {"event_rate", "loss_per_merger"} & extras.keys():
+            raise ValueError("cannot combine total removal and encounter rates")
