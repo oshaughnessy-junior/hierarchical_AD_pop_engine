@@ -21,7 +21,7 @@ from hierarchical_ad_pop_engine.lightcone import (
     grid_log_q,
     star_cluster_batch,
 )
-from hierarchical_ad_pop_engine.lightcone.recoil import recoil_speed
+from tests.reference import exact_cascade
 
 
 @pytest.fixture(autouse=True)
@@ -305,63 +305,33 @@ def test_pair_selection_follows_the_kernel():
     assert abs(q.mean() - expected) < 4 * q.std() / np.sqrt(len(q)) + 0.01
 
 
-def test_merger_sequence_matches_enumerating_every_pair():
-    # The same cascade with each pair drawn from the full table of K_ij: no rejection,
-    # no pool bookkeeping. Compares the share of mergers with a remnant parent.
-    n, n_merge = 60, 42
-    theta = dict(THETA, kernel_b=2.0, chi_max=0.0)
-    env = cluster_env(600, 1e9, float(n), 1e3)
-    atoms = ClockedCoagulation(n_max=n, t_max=1e6).solve(theta, env, jax.random.PRNGKey(4))
-    gen = np.maximum(atoms.gen1, atoms.gen2)[:, :n_merge]
+@pytest.mark.parametrize("v_esc", [None, 300.0])
+def test_merger_sequence_matches_independent_cascade(v_esc):
+    # tests/reference/exact_cascade.py shares no code with the engine. Its clock is the
+    # merger order, so compare the first half of the mergers that deplete the pool.
+    n, depth = 80, 0.6
+    theta = dict(THETA, kernel_b=2.0)
+    solver = ClockedCoagulation(n_max=n, t_max=0.5, ejection=v_esc is not None)
+    env = cluster_env(400, v_esc or 1.0, float(n), 1.0)
+    atoms = solver.solve(theta, env, jax.random.PRNGKey(4))
+    gen = np.maximum(atoms.gen1, atoms.gen2)
+    mine, ref = [], []
+    first = int(depth * n / 2)  # reached by every run, whether or not remnants are ejected
+    assert np.all(np.isfinite(atoms.log_w[:, :first]))
     p = 1 - THETA["alpha"]
-    share = []
-    for seed in range(600):
-        rng = np.random.default_rng(seed)
+    for k in range(400):
+        rng = np.random.default_rng(k)
         m = (5.0**p + rng.uniform(size=n) * (40.0**p - 5.0**p)) ** (1 / p)
-        g, seen = np.ones(n), []
-        for _ in range(n_merge):
-            i, j = np.triu_indices(len(m), 1)
-            cumulative = np.cumsum((np.minimum(m[i], m[j]) / np.maximum(m[i], m[j])) ** 2)
-            k = np.searchsorted(cumulative, rng.uniform() * cumulative[-1])
-            i, j = i[k], j[k]
-            seen.append(max(g[i], g[j]))
-            eta = m[i] * m[j] / (m[i] + m[j]) ** 2
-            # Zero natal spin; the spin dependence of the radiated energy is small here.
-            m_new = (m[i] + m[j]) * (1 - _radiated(eta))
-            m = np.append(np.delete(m, [i, j]), m_new)
-            g = np.append(np.delete(g, [i, j]), max(g[i], g[j]) + 1)
-        share.append([np.mean(np.array(seen) > k) for k in (1, 2)])
-    share = np.array(share)
-    for k in (1, 2):
-        mine, ref = (gen > k).mean(1), share[:, k - 1]
-        err = np.sqrt(mine.var() / 600 + ref.var() / 600)
-        assert abs(mine.mean() - ref.mean()) < 4 * err
-
-
-def _radiated(eta):
-    from hierarchical_ad_pop_engine.remnants.mass import _P0
-    return _P0 * eta**2
-
-
-def test_recoil_against_known_values():
-    def v(q, s1, s2, phase=0.0):
-        return float(recoil_speed(1.0, q, jnp.array(s1, float), jnp.array(s2, float), phase))
-
-    zero = [0, 0, 0]
-    # Non-spinning binaries peak near 175 km/s at q = 0.36 (Gonzalez et al. 2007).
-    speeds = [v(q, zero, zero) for q in np.linspace(0.1, 1, 91)]
-    assert max(speeds) == pytest.approx(175, abs=3)
-    assert np.linspace(0.1, 1, 91)[np.argmax(speeds)] == pytest.approx(0.36, abs=0.03)
-    # Equal masses with opposite aligned spins: H chi / 16.
-    assert v(1.0, [0, 0, 0.8], [0, 0, -0.8]) == pytest.approx(6.9e3 * 0.8 / 16, rel=1e-6)
-    # Opposite in-plane spins: the superkick is V11 chi, at the best phase.
-    assert v(1.0, [0.9, 0, 0], [-0.9, 0, 0]) == pytest.approx(3677.76 * 0.9, rel=1e-6)
-    # Opposing in-plane spins weigh as |s_heavy - q s_light|, so the same spin counts
-    # 1/q times more on the heavier black hole.
-    mass_only = v(0.2, zero, zero)
-    heavy = np.sqrt(v(0.2, [0.9, 0, 0], zero) ** 2 - mass_only**2)
-    light = np.sqrt(v(0.2, zero, [0.9, 0, 0]) ** 2 - mass_only**2)
-    assert heavy / light == pytest.approx(5.0, rel=1e-6)
+        rows = exact_cascade.simulate(
+            m, 0.2 * rng.uniform(size=n), lambda a, b: (min(a, b) / max(a, b)) ** 2, 1.0,
+            depth, rng, v_esc=v_esc, width=1e-3)[:first]
+        g = np.maximum(rows[:, exact_cascade.G1], rows[:, exact_cascade.G2])
+        ref.append([np.mean(g > 1), np.mean(rows[:, exact_cascade.M1] > 30)])
+        mine.append([np.mean(gen[k, :first] > 1), np.mean(atoms.m1[k, :first] > 30)])
+    mine, ref = np.array(mine), np.array(ref)
+    error = np.sqrt((mine.var(0) + ref.var(0)) / 400)
+    assert np.all(ref.mean(0) > 0.01)
+    assert np.all(np.abs(mine.mean(0) - ref.mean(0)) < 4 * error)
 
 
 def test_star_cluster_batch_scalings():

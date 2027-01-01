@@ -14,6 +14,7 @@ from .environments import (
     star_cluster_batch,
 )
 from .formation import LogNormalPeakRate, MadauRate
+from .thin import ThinnedBank, check_thinning, thin
 
 __all__ = [
     "ClockedCoagulation",
@@ -24,7 +25,10 @@ __all__ = [
     "LogNormalPeakRate",
     "MadauRate",
     "PowerLaw",
+    "ThinnedBank",
+    "check_thinning",
     "draw_catalog",
     "grid_log_q",
     "star_cluster_batch",
+    "thin",
 ]

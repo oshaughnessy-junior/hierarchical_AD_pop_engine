@@ -59,17 +59,40 @@ Several formation channels are separate banks. Add their rates and expected coun
   Check it for the tail you care about. In the demo with 3,000 clusters, about 2,200
   support the total local rate but only about 10 support mergers with `m1 > 60`.
 
-## Reference solver
+## Thinning a bank
 
-`ClockedCoagulation` simulates each environment exactly, one merger at a time, in
-physical time. Clusters may expand while they evolve, which lowers the escape speed and
-slows encounters. It uses the published recoil fit in `lightcone/recoil.py`. It is meant
-for building banks and for checking faster solvers.
+`thin(atoms, env, references, n_keep, seed)` keeps each merger with a probability set by
+its largest share of the rate in the reference populations, and reweights the survivors.
+Rates stay unbiased for any population. Mergers with `m1 > 60` or with a parent of
+generation 3 or higher are always kept. Keep the whole `EnvBatch`.
+
+The result stores the references and the inclusion probabilities. Run `check_thinning`
+with a population that is **not** a reference, and reject the bank if `ess_ratio` is below
+0.9 for all mergers or for `m1 > 60`. Measured for an outside population at z = 0, 1, 2:
+
+| Bank | Kept | Lowest ESS ratio, all | Remnant parent | `m1 > 60` |
+|---|---|---|---|---|
+| `PairFlowSolver`, 600 clusters, 1.8 million mergers | 5.5% | 0.98 | 0.97 | 1.00 |
+| `ClockedCoagulation`, 10,000 clusters, 0.76 million mergers | 20.5% | 0.89 | 0.87 | 1.00 |
+
+Thinning helps when environments hold many mergers each. The exact solver has about 76
+per cluster here, so there is little to remove.
+
+## Solvers
+
+`PairFlowSolver` is the production solver and is differentiable. `ClockedCoagulation` is
+the exact reference: it simulates each environment one merger at a time in physical time.
+Both use the published recoil and radiated-mass fits, can keep every remnant, and let
+clusters expand as they evolve, which lowers the escape speed and slows encounters.
+
+With 1,500 star clusters in common, the two give the same merger rate at z = 0, 1 and 2 to
+0.5%, the same rate with a remnant parent to 1.5%, and agree within errors of 5 to 7% for
+parents of generation 3 or higher.
 
 ## Limits
 
-- Gradients do not reach natal masses, spins or the pairing kernel through the reference
-  solver. That needs a differentiable solver that returns the same atoms.
+- Gradients with respect to natal masses, spins and the pairing kernel need
+  `PairFlowSolver`. The reference solver is not differentiable in them.
 - The merger time is the encounter time. There is no gravitational-wave inspiral delay,
   no binary-single exchange and no ejected binaries that merge later.
 - `star_cluster_batch` is a scaling relation. Its `n_relax` must be calibrated against

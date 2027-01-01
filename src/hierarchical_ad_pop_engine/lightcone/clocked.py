@@ -24,9 +24,8 @@ from jax import Array
 
 from ..contracts import EnvBatch, MergerAtoms
 from ..kernels import log_pairing_kernel
-from ..remnants.mass import M_rem
+from ..remnants.published import radiated_fraction, recoil_components, recoil_speed
 from ..remnants.spin_vector import chi_rem_vec
-from .recoil import recoil_speed
 
 
 def power_law_natal(theta: dict, extras: dict, key: Array, n: int) -> tuple[Array, Array]:
@@ -57,6 +56,8 @@ class ClockedCoagulation(eqx.Module):
     #: True draws isotropic spin directions per merger; False aligns all spins.
     isotropic: bool = eqx.field(static=True, default=True)
     natal: Callable = eqx.field(static=True, default=power_law_natal)
+    #: False keeps every remnant, whatever the escape speed.
+    ejection: bool = eqx.field(static=True, default=True)
 
     def solve(self, theta: dict, env: EnvBatch, key: Array) -> MergerAtoms:
         if self.n_max < 2:
@@ -132,9 +133,12 @@ class ClockedCoagulation(eqx.Module):
             spins = self._spins(k_spin, chi[pair])
             t = s if t_exp is None else t_exp * jnp.expm1(s / t_exp)
             v_now = v_esc if t_exp is None else v_esc * (1.0 + t / t_exp) ** (-1 / 3)
+            q = m[small] / m[big]
             phase = jnp.pi * jax.random.uniform(k_phase)
-            kept = recoil_speed(m[big], m[small], spins[0], spins[1], phase) < v_now
-            m_new = M_rem(m[big], m[small], spins[0, 2], spins[1, 2])
+            kick = recoil_speed(*recoil_components(q, spins[0], spins[1]), phase)
+            kept = (kick < v_now) | (not self.ejection)
+            radiated = radiated_fraction(q, spins[0, 2], spins[1, 2])
+            m_new = (m[big] + m[small]) * (1.0 - radiated)
             remnant_spin = chi_rem_vec(m[big], m[small], spins[0], spins[1])
             # Aligned runs carry the signed component; isotropic runs the magnitude.
             chi_new = jnp.linalg.norm(remnant_spin) if self.isotropic else remnant_spin[2]
