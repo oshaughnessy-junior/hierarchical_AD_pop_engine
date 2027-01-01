@@ -199,8 +199,11 @@ metallicities 0.0002 to 0.025, initial escape speeds 21 to 213 km/s). Status:
 - **Above 213 km/s:** nothing to calibrate against. The scalings are free parameters with
   wide priors.
 
-The 500-model grid can be planned on this basis once the new cascade supports the
-calibrated clusters. Its size should be set by a small pilot first.
+The new cascade supports the calibrated clusters. With the steep pairing law it agrees with
+the clocked reference solver up to 120 km/s. At 213 km/s it fails, because rare heavy
+black holes should meet partners one at a time and the mean-field equations do not describe
+that. Use the clocked reference solver there. Plan the 500-model grid on this basis, and
+set its size with a small pilot first.
 
 ## Merge order
 
