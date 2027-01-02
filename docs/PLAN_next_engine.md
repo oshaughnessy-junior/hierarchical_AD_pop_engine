@@ -199,10 +199,41 @@ metallicities 0.0002 to 0.025, initial escape speeds 21 to 213 km/s). Status:
 - **Above 213 km/s:** nothing to calibrate against. The scalings are free parameters with
   wide priors.
 
-The 500-model grid can be planned on this basis once the new cascade supports the
-calibrated clusters. Its size should be set by a small pilot first.
+The new cascade supports the calibrated clusters. With the steep pairing law it agrees with
+the clocked reference solver up to 120 km/s. At 213 km/s it fails, because rare heavy
+black holes should meet partners one at a time and the mean-field equations do not describe
+that. Use the clocked reference solver there, with
+`n_max` of at least 1024: at 213 km/s the default of 256 gives 13.8% of mergers above 60
+solar masses, against 12.7% at 2048.
 
-## Merge order
+## Grid size, from a pilot
 
-PR 5 (this plan), then PR 7 (solvers), then PR 6 (light cone). PRs 2, 3 and 4 carry the
-base underneath them into `main`.
+A pilot with 12 models of 4,096 clusters each, on the clocked reference solver with `n_max`
+1024, replaces the 500-model estimate above. One model costs about 350 core seconds.
+
+- **Done, at or below 213 km/s:** 24 models of 12,000 clusters with `n_max` 1024, in 5.9 core
+  hours. Across models the local share above 60 solar masses runs from 0.52 to 1.23% and the
+  share with a remnant parent from 11.3 to 19.9%. These shares describe only such clusters.
+- **Interpolation there:** a quadratic in the three parameters, plus a cubic term in natal
+  spin, predicts left-out models within 1.8%. The cubic term was chosen after seeing them,
+  so it still needs an independent test.
+- **Not started, above 213 km/s:** the same 24 models for faster clusters, following every
+  black hole at 7.3 core seconds per cluster instead of 0.08. With `n_max` 1024 these
+  clusters give 1.40 ± 0.10 times too many local mergers above 60 solar masses.
+- **Growth of one black hole:** without a limit, the median heaviest black hole there reaches
+  12,600 solar masses. PR 10 adds an optional limit, `max_encounter_ratio`. At 10 times the
+  average encounter rate it lowers that to 560 solar masses, leaves the calibrated clusters
+  nearly unchanged, and changes the rate above 60 by 1.25 ± 0.14 at z = 0 and 0.67 ± 0.06 at
+  z = 1. Running both versions takes about 145 core hours.
+- **Main weakness:** 69% of the local rate above 60 solar masses comes from clusters faster
+  than 213 km/s, where nothing is calibrated. That share comes from the pilot with `n_max`
+  1024, so it is probably too high. The fast set
+  must vary that physics, and a fit in those parameters is untested.
+
+Use the same clusters and seeds in every model. Changing cluster masses, radii or formation
+history needs no new runs.
+
+## Merge status
+
+PRs 5 (this plan), 7 (solvers), 6 (light cone) and 8 (cluster calibration) are merged into
+`reassess-9d-repairs-20261210`. PRs 2, 3 and 4 still carry that branch into `main`.
