@@ -218,6 +218,34 @@ The natal masses must follow metallicity. The upper end for first-generation mem
 CMC mergers is about 42 Msun at Z = 0.002, 28 at 0.0063, 21 at 0.011 and 15 at 0.02, apart
 from rare products of stellar collisions.
 
+### Above 213 km/s: runaway growth and the encounter limit
+
+Under this steep law one black hole can take most encounters of a fast cluster. In 96
+simulated clusters at 216 to 585 km/s, drawn towards those with many heavy mergers, the
+heaviest black hole reached a median of 1.3e4 Msun. The public CMC set has no cluster this
+fast, so nothing here says whether that is right.
+
+`theta["max_encounter_ratio"]` bounds it: no black hole meets others more than that many
+times as often as the average black hole of its cluster. It is off by default. Use it to
+bracket the uncertainty. The table uses the same 96 clusters, each with its full number of
+black holes (`n_max=12288`), weighted to an illustrative population above 213 km/s:
+
+| Quantity | No limit | Limit 10 | Ratio |
+|---|---|---|---|
+| Median heaviest black hole (unweighted) | 12,600 Msun | 560 Msun | |
+| `m1 > 60` share, z = 0 | 3.2 +- 0.8% | 4.0 +- 0.9% | 1.25 +- 0.14 |
+| `m1 > 60` share, z = 1 | 13.0 +- 2.0% | 8.8 +- 1.3% | 0.67 +- 0.06 |
+| `m1 > 200` share, z = 1 | 6.7 +- 1.5% | 0.8 +- 0.2% | 0.12 +- 0.02 |
+
+Total rates agree within 1%. A limit of 10 leaves the calibrated clusters nearly as they
+were: the remnant share at 213 km/s is 32.5 +- 0.2% against 33.2 +- 0.3% without it, and the
+`m1 > 60` share 13.0% against 12.6%. A limit of 5 lowers that remnant share to 30.5%, and 3
+to 27.5% (CMC: 33.1%), so CMC disfavours limits well below 10.
+
+Without the limit, use the full number of black holes above 213 km/s. `n_max=1024` gives a
+rate above 60 Msun that is 1.38 +- 0.11 times too high at z = 0 and 1.14 +- 0.06 at z = 1.
+With a limit of 10 these ratios are 0.93 +- 0.16 and 0.93 +- 0.04.
+
 `PairFlowSolver` models these clusters too. Set `mass_bins=16` for `CMC_PAIRING`. It is a
 mean-field solver: in clusters with escape speeds of 120 km/s and above, single runs can run
 away because rare heavy black holes take most encounters, and results at 185 and 213 km/s

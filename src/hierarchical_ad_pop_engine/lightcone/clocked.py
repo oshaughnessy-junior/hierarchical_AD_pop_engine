@@ -23,6 +23,14 @@ Three optional entries of ``extras`` describe black holes that leave without mer
 CMC supplies ``removal_rate`` per black hole and ``removed_per_merger`` instead
 of ``event_rate`` and ``loss_per_merger``. These specify total losses including mergers.
 
+Under a steep kernel one heavy black hole can take most of the encounters of a fast
+cluster and grow to thousands of solar masses. ``theta["max_encounter_ratio"]`` (1 or more)
+limits that: no black hole meets others more than this many times as often as the average
+black hole of its cluster at that moment. Pair weights become ``K r_i r_j``, with one ``r <= 1``
+per mass bin, so the limit holds for the mean of a bin (see ``N_BINS``). Left out, there is
+no limit. With ``event_rate`` or ``removal_rate`` it changes only who meets. In the two-body
+mode it also lowers the total rate.
+
 The output is a fixed bank. It is not differentiable in ``theta``; gradients reach the
 environment distribution, formation history and cosmology through the light cone.
 """
@@ -60,6 +68,27 @@ def power_law_natal(theta: dict, extras: dict, key: Array, n: int) -> tuple[Arra
 
 #: Mass bins of the table that proposes pairs.
 N_BINS = 64
+#: Particles per block in the search for a member of a mass bin.
+BLOCK = 128
+
+
+def _limit_encounters(log_r: Array, log_kernel: Array, count: Array, ratio: Array,
+                      steps: int = 4) -> Array:
+    """Log reduction factor per mass bin that keeps encounter rates below ``ratio`` x mean.
+
+    Fixed-point steps from ``log_r``. Few are needed from the factors before the last
+    event, which changes the pool little, and many from scratch.
+    """
+    partners = jnp.maximum(count[None, :] - jnp.eye(count.size), 0.0)
+    log_partners = jnp.where(partners > 0, jnp.log(jnp.maximum(partners, 1.0)), -jnp.inf)
+    total = jnp.sum(count)
+
+    def step(_, log_r):
+        log_rate = jax.nn.logsumexp(log_kernel + log_partners + log_r, axis=1)
+        log_mean = jax.nn.logsumexp(log_rate + log_r, b=count) - jnp.log(total)
+        return jnp.minimum(jnp.log(ratio) + log_mean - log_rate, 0.0)
+
+    return jax.lax.fori_loop(0, steps, step, log_r)
 
 
 class ClockedCoagulation(eqx.Module):
@@ -103,6 +132,7 @@ class ClockedCoagulation(eqx.Module):
     def _solve_one(self, theta, key, v_esc, n_bh, log_rate_const, extras) -> MergerAtoms:
         size = self.n_max
         a, b = theta.get("kernel_a", 0.0), theta.get("kernel_b", 0.0)
+        ratio = theta.get("max_encounter_ratio")
         k_natal, k_run = jax.random.split(key)
         m, chi = self.natal(theta, extras, k_natal, size)
         n0 = jnp.clip(jnp.round(n_bh), 0, size).astype(int)
@@ -140,10 +170,21 @@ class ClockedCoagulation(eqx.Module):
         q_bound = jnp.where(b < 0, low[light] / high[heavy],
                             jnp.minimum(high[light] / low[heavy], 1.0))
         log_table = a * jnp.log(edge[:, None] + edge) + b * jnp.log(q_bound)
+        middle = jnp.sqrt(low * high)
+        log_middle = log_pairing_kernel(middle[:, None], middle, a, b)
 
         def mass_bin(m):
             index = jnp.floor(jnp.log(m / m_lo) / bin_width)
             return jnp.clip(index, 0, N_BINS - 1).astype(int)
+
+        def padded_blocks(bins):
+            return jnp.pad(bins, (0, -size % BLOCK), constant_values=N_BINS).reshape(-1, BLOCK)
+
+        bins = jnp.where(active, mass_bin(m), N_BINS)
+        count = jnp.zeros(N_BINS + 1).at[bins].add(1.0)[:N_BINS]
+        log_r = jnp.zeros(N_BINS)
+        if ratio is not None:
+            log_r = _limit_encounters(log_r, log_middle, count, ratio, steps=200)
 
         def running(state):
             return (state["n"] >= 2) & (state["s"] < s_max)
@@ -152,11 +193,14 @@ class ClockedCoagulation(eqx.Module):
             keys = jax.random.split(state["key"], 8)
             key, k_s, k_i, k_u, k_spin, k_phase, k_loss, k_in = keys
             n, m, chi, gen = state["n"], state["m"], state["chi"], state["gen"]
-            bins = jnp.where(jnp.arange(size) < n, state["bin"], N_BINS)
-            count = jnp.zeros(N_BINS + 1).at[bins].add(1.0)[:N_BINS]
+            bins, count = state["bin"], state["count"]  # free slots are in bin N_BINS
             # Ordered pairs of different black holes in each pair of bins.
             pairs = count[:, None] * (count - jnp.eye(N_BINS))
             log_weight = log_table + jnp.log(pairs)
+            log_r = state["log_r"]
+            if ratio is not None:
+                log_r = _limit_encounters(log_r, log_middle, count, ratio)
+                log_weight = log_weight + log_r[:, None] + log_r
             log_top = jnp.max(log_weight)
             summed = jnp.cumsum(jnp.exp(log_weight - log_top).ravel())
             k_cell, k_first, k_second = jax.random.split(k_i, 3)
@@ -165,7 +209,13 @@ class ClockedCoagulation(eqx.Module):
             first, second = jnp.divmod(jnp.minimum(cell, N_BINS**2 - 1), N_BINS)
 
             def place(which, rank):
-                return jnp.minimum(jnp.searchsorted(jnp.cumsum(bins == which), rank), n - 1)
+                # Slot of the rank-th particle in a bin: first its block, then the slot.
+                hits = (padded_blocks(bins) == which).astype(int)
+                before = jnp.cumsum(jnp.sum(hits, axis=1))
+                block = jnp.minimum(jnp.searchsorted(before, rank), before.size - 1)
+                rank = rank - jnp.where(block > 0, before[block - 1], 0)
+                slot = BLOCK * block + jnp.searchsorted(jnp.cumsum(hits[block]), rank)
+                return jnp.minimum(slot, n - 1)
 
             # Ranks within each bin. In a shared bin the second skips the first.
             most = jnp.maximum(count[jnp.stack([first, second])].astype(int), 1)
@@ -212,17 +262,27 @@ class ClockedCoagulation(eqx.Module):
             chi_new = jnp.linalg.norm(remnant_spin) if self.isotropic else remnant_spin[2]
             gen_new = jnp.maximum(gen[big], gen[small]) + 1.0
 
-            # Live particles fill slots [0, n). Fill the lower freed slot with the
-            # remnant if kept, and close the gaps with particles from the end.
+            # Live particles fill slots [0, n). A merger puts the remnant in the lower freed
+            # slot if it is kept, and particles from the end close the gaps. Writing only
+            # the slots that change keeps each step cheap.
             lo, hi = jnp.minimum(i, j), jnp.maximum(i, j)
-
-            def compact(x, new):
-                x = x.at[hi].set(x[n - 1])
-                return jnp.where(kept, x.at[lo].set(new), x.at[lo].set(x[n - 2]))
+            gap = jnp.where(merged, hi, small)
 
             def advance(x, new):
-                x_lost = x.at[small].set(x[n - 1])
-                return jnp.where(merged, compact(x, new), jnp.where(hit, x_lost, x))
+                last = x[n - 1]
+                at_lo = jnp.where(kept, new, jnp.where(hi == n - 2, last, x[n - 2]))
+                x = x.at[gap].set(jnp.where(hit, last, x[gap]))
+                return x.at[lo].set(jnp.where(merged, at_lo, x[lo]))
+
+            n_new = jnp.where(merged, n - 2 + kept, n - hit)
+            bin_new = mass_bin(m_new)
+            count_new = count.at[bins[small]].add(-1.0 * hit)
+            count_new = count_new.at[bins[big]].add(-1.0 * merged)
+            count_new = count_new.at[bin_new].add(1.0 * (merged & kept))
+            # Mark the slots behind the last particle as free.
+            bins_new = advance(bins, bin_new)
+            for k in (n - 1, n - 2):
+                bins_new = bins_new.at[k].set(jnp.where(k >= n_new, N_BINS, bins_new[k]))
 
             e = state["events"]
             record = dict(
@@ -239,14 +299,18 @@ class ClockedCoagulation(eqx.Module):
             })
             return dict(
                 key=key, s=s, out=out,
-                n=jnp.where(merged, n - 2 + kept, n - hit),
+                n=n_new,
                 m=advance(m, m_new),
                 chi=advance(chi, chi_new),
                 gen=advance(gen, gen_new),
-                bin=advance(state["bin"], mass_bin(m_new)),
+                bin=bins_new,
+                count=count_new,
                 events=e + merged,
+                log_r=log_r,
             )
 
         state = dict(key=k_run, s=jnp.asarray(0.0), n=n0, m=m, chi=chi,
-                     gen=jnp.ones(size), bin=mass_bin(m), events=jnp.asarray(0), out=blank)
+                     gen=jnp.ones(size), bin=bins, count=count,
+                     events=jnp.asarray(0), out=blank,
+                     log_r=log_r)
         return jax.lax.while_loop(running, attempt, state)["out"]

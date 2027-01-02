@@ -170,6 +170,8 @@ class PairFlowSolver(eqx.Module):
 
     def solve_with_report(self, theta, env: EnvBatch, key) -> tuple[MergerAtoms, CascadeReport]:
         check_removal_fields(env.extras)
+        if "max_encounter_ratio" in theta:
+            raise ValueError("max_encounter_ratio needs ClockedCoagulation")
         row = (env.v_esc, env.n_bh, env.log_rate_const, env.extras)
         if self.depletion is not None and "t_expand" in env.extras:
             raise NotImplementedError("t_expand needs the clock, not a depletion target")
